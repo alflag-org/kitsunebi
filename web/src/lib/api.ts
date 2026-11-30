@@ -20,13 +20,14 @@ async function readError(response: Response): Promise<ApiError> {
   return { status: response.status, message, requestId, code };
 }
 
-async function request<T>(url: string, init: RequestInit = {}): Promise<ApiResult<T>> {
+/** Versioned management resources. Authentication is supplied by the same-origin session. */
+export async function api<T>(path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
   const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   let response: Response;
   try {
-    response = await fetch(url, { ...init, credentials: 'same-origin', headers });
+    response = await fetch(`${API_PREFIX}${path}`, { ...init, credentials: 'same-origin', headers });
   } catch (cause) {
     if (isAbortError(cause)) throw cause;
     return { error: { status: 0, message: 'Controller is unreachable' } };
@@ -40,16 +41,6 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<ApiResul
   } catch {
     return { error: { status: 502, message: 'Controller returned invalid JSON' } };
   }
-}
-
-/** Versioned management resources. Authentication is supplied by the same-origin session. */
-export function api<T>(path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
-  return request<T>(`${API_PREFIX}${path}`, init);
-}
-
-/** Public controller endpoints such as /health remain outside the versioned resource API. */
-export function publicApi<T>(path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
-  return request<T>(path, init);
 }
 
 export type SessionResponse = { csrf_token: string };

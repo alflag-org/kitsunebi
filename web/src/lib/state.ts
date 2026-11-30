@@ -3,25 +3,36 @@ import type { ApiError, JsonObject } from './types';
 export type StateTone = 'good' | 'warn' | 'bad' | 'neutral';
 export type DriftState = 'drift' | 'in-sync' | 'unknown';
 
-const SENSITIVE_KEY = /pass(word)?|secret|token|credential|private[_ -]?key|api[_ -]?key|authorization|cookie|jwt/i;
-
-export function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY.test(key);
-}
-
-export function safeDisplay(key: string, value: unknown): string {
-  if (isSensitiveKey(key)) return '[redacted by policy]';
-  if (value === null || value === undefined || value === '') return '—';
-  if (typeof value === 'object') return JSON.stringify(value, null, 2);
-  return String(value);
-}
-
 export function isUnsupportedError(error?: ApiError): boolean {
   return Boolean(error && (error.status === 501 || error.code === 'unsupported' || /unsupported|capability/i.test(error.message)));
 }
 
+export function operatorError(error: ApiError): string {
+  if (isUnsupportedError(error)) return 'This feature is unavailable here.';
+  switch (error.status) {
+    case 0: return 'Cannot reach the controller. Check your connection.';
+    case 400:
+    case 422: return 'Check the values and try again.';
+    case 401: return 'Sign in again to continue.';
+    case 403: return 'You do not have permission for this request.';
+    case 404: return 'The requested item could not be found.';
+    case 408:
+    case 504: return 'The request timed out.';
+    case 409:
+    case 412: return 'The item has changed since it was loaded.';
+    case 413: return 'The upload exceeds the size limit.';
+    case 429: return 'Too many requests. Try again shortly.';
+    default: return 'The controller could not complete the request.';
+  }
+}
+
 export function isOfflineError(error?: ApiError): boolean {
   return Boolean(error && (error.status === 0 || /unreachable|offline|network/i.test(error.message)));
+}
+
+export function canRetryRead(error: ApiError): boolean {
+  if (isUnsupportedError(error)) return false;
+  return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500;
 }
 
 export function stateTone(value: unknown): StateTone {

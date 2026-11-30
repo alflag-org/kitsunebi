@@ -1,6 +1,7 @@
+import { fieldValue, policyGrants, recordName, recordReferences, resourceView } from './resourcePresentation';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api, bindingMatchesScope, changeMutationPayload, collection, mutationHeaders, publicApi, session, sha256Json, stageSessionContent, strongSessionVersionTag } from './api';
-import { driftState, isOfflineError, isSensitiveKey, isUnsupportedError, safeDisplay, stateTone } from './state';
+import { api, bindingMatchesScope, changeMutationPayload, collection, mutationHeaders, session, sha256Json, stageSessionContent, strongSessionVersionTag } from './api';
+import { canRetryRead, driftState, isOfflineError, operatorError, isUnsupportedError, stateTone } from './state';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -23,11 +24,13 @@ describe('api client', () => {
     await expect(api('/services')).resolves.toEqual({ error: { status: 409, message: 'capability unavailable', requestId: 'req-42' } });
   });
 
-  it('keeps public health endpoints outside the versioned resource prefix', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"status":"healthy"}', { status: 200, headers: { 'content-type': 'application/json' } }));
-
-    await expect(publicApi<{ status: string }>('/health')).resolves.toEqual({ data: { status: 'healthy' } });
-    expect(fetchMock).toHaveBeenCalledWith('/health', expect.objectContaining({ credentials: 'same-origin' }));
+  it('keeps diagnostic details out of notices and offers retry only for transient reads', () => {
+    const failure = { status: 503, message: 'private-upstream-host', requestId: 'internal-request' };
+    expect(operatorError(failure)).toBe('The controller could not complete the request.');
+    expect(canRetryRead(failure)).toBe(true);
+    const denial = { ...failure, status: 403 };
+    expect(operatorError(denial)).toContain('permission');
+    expect(canRetryRead(denial)).toBe(false);
   });
 
   it('fetches the authenticated same-origin session for CSRF initialization', async () => {
@@ -190,9 +193,24 @@ describe('resource state helpers', () => {
     expect(driftState({ id: 'svc-3', state: 'stopped' })).toBe('unknown');
   });
 
-  it('redacts credential-shaped fields before rendering API records', () => {
-    expect(isSensitiveKey('gameap_token')).toBe(true);
-    expect(safeDisplay('gameap_token', 'should-not-render')).toBe('[redacted by policy]');
-    expect(safeDisplay('version', 'rev-7')).toBe('rev-7');
+  it('shows only explicitly selected resource fields and never serializes nested API objects', () => {
+    const artifact = {
+      id: 'artifact-1', name: 'WorldEdit', kind: 'plugin', version: '7.3', source: 'private-provider-url',
+      metadata: { description: 'private-metadata' }, digest: 'private-digest', filename: 'WorldEdit.jar',
+      compatibility: { token: 'private-token' }, future_column: 'private-future'
+    };
+    const view = resourceView('Artifacts');
+    expect(recordName('Artifacts', artifact)).toBe('WorldEdit');
+    expect([...view.columns, ...(view.details ?? [])].map(field => fieldValue(artifact, field)))
+      .toEqual(['Plugin', '7.3', 'WorldEdit.jar', '']);
+    expect(recordReferences('Artifacts', artifact)).toEqual([{ label: 'ID', value: 'artifact-1' }]);
+  });
+
+  it('keeps policy grants scoped and includes only explicitly returned permission names', () => {
+    const grants = policyGrants({ grants: [
+      { actor: 'a', service_scope: null, role: 'service_maintainer', private_key: 'hidden',
+        permissions: ['files.read', { token: 'hidden' }] }
+    ] });
+    expect(grants).toEqual([{ actor: 'a', scope: '', role: 'Service maintainer', permissions: ['files.read'] }]);
   });
 });

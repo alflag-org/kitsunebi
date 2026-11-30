@@ -12,35 +12,34 @@ async function install(page: Page) {
     services,
     'services/s1': services[0],
     clusters: [{ id: 'c1', key: 'survival-main' }],
-    'execution-units': units,
-    'change-sessions': [
-      { id: 'finished', state: 'Accepted' }, { id: 'working', state: 'Editing', target_cluster: 'c1' }
-    ],
-    'proxy-pools': [{ id: 'p1', key: 'edge', instances: ['a', 'b'] }]
+    'execution-units': units
   };
+  const requests: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === '/health' || path.startsWith('/api/v1/')) requests.push(`${request.method()} ${path}`);
+  });
   await page.route('**/health', (route) => route.fulfill({ json: { status: 'healthy' } }));
   await page.route('**/api/v1/**', (route) => {
     const path = new URL(route.request().url()).pathname.slice('/api/v1/'.length);
     return route.fulfill(path in records ? { json: records[path] } : { status: 404, json: { error: 'missing' } });
   });
+  return requests;
 }
 
 test('searches real service names and clusters, filters lifecycle and opens a reloadable detail', async ({ page }) => {
-  await install(page);
+  const requests = await install(page);
   await page.goto('/');
   const directory = page.getByRole('region', { name: 'Service directory' });
   await expect(directory.getByRole('row')).toHaveCount(3);
-  await expect(page.getByText('2 instances')).toBeVisible();
-  await expect(page.getByText('Editing', { exact: true })).toBeVisible();
-  await expect(page.getByText(/finished|accepted/i)).toHaveCount(0);
+  await expect(directory.getByText('survival-main')).toBeVisible();
+  expect([...requests].sort()).toEqual(['GET /api/v1/clusters', 'GET /api/v1/services']);
+  await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Active changes' })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Dashboard', exact: true })).toHaveCount(0);
   await page.getByRole('combobox', { name: 'Filter by lifecycle' }).selectOption('Maintenance');
   await expect(directory.getByRole('row')).toHaveCount(2);
   await expect(directory.getByRole('link', { name: /Creative/ })).toBeVisible();
-  const refresh = page.waitForResponse('**/api/v1/services');
-  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-  await refresh;
-  await expect(page.getByRole('combobox', { name: 'Filter by lifecycle' })).toHaveValue('Maintenance');
-  await expect(directory.getByRole('row')).toHaveCount(2);
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await page.getByRole('searchbox').fill('survival-main');
   await expect(directory.getByRole('row')).toHaveCount(2);
@@ -54,7 +53,7 @@ test('searches real service names and clusters, filters lifecycle and opens a re
   await page.goBack();
   await expect(page.getByRole('heading', { level: 1, name: 'Survival' })).toBeVisible();
   await page.goBack();
-  await expect(page.getByRole('heading', { name: 'Service overview' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: 'Services', exact: true })).toBeVisible();
 });
 
 test('keeps services readable when clusters are unavailable', async ({ page }) => {
@@ -62,8 +61,52 @@ test('keeps services readable when clusters are unavailable', async ({ page }) =
   await page.route('**/api/v1/clusters', (route) => route.fulfill({ status: 403, json: { error: 'Forbidden' } }));
   await page.goto('/');
   await expect(page.getByRole('alert')).toContainText('Cluster names unavailable');
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
   await expect(page.getByRole('row', { name: /Survival/ })).toContainText('Name unavailable');
   await expect(page.getByRole('row', { name: /Creative/ })).toContainText('Unassigned');
+});
+
+test('retries a failed cluster lookup without reloading services or replaying actions', async ({ page }) => {
+  const requests = await install(page);
+  let available = false;
+  await page.route('**/api/v1/clusters', (route) => route.fulfill(available
+    ? { json: [{ id: 'c1', key: 'survival-main' }] }
+    : { status: 503, json: { message: 'private-upstream-host', request_id: 'private-request-id' } }));
+  await page.goto('/services');
+  const warning = page.getByRole('alert');
+  await expect(warning).toContainText('Cluster names unavailable');
+  await expect(warning).not.toContainText('private-upstream-host');
+  await page.getByRole('combobox', { name: 'Filter by lifecycle' }).selectOption('Active');
+
+  const beforeRetry = requests.length;
+  available = true;
+  await warning.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByRole('row', { name: /Survival/ })).toContainText('survival-main');
+  await expect(warning).toHaveCount(0);
+  await expect(page.getByRole('combobox', { name: 'Filter by lifecycle' })).toHaveValue('Active');
+  expect(requests.slice(beforeRetry)).toEqual(['GET /api/v1/clusters']);
+});
+
+test('lists both plugins and mods while keeping internal artifact metadata out of the workspace', async ({ page }) => {
+  await install(page);
+  const records = [
+    { id: 'p', name: 'WorldEdit', kind: 'plugin' },
+    { id: 'm', name: 'Lithium', kind: 'mod' },
+    { id: 's', name: 'Paper server', kind: 'server' }
+  ].map((record) => ({
+    ...record, version: '1.0.0', filename: `${record.name}.jar`,
+    digest: 'a'.repeat(64), metadata: 'private-build-metadata'
+  }));
+  await page.route('**/api/v1/artifacts*', (route) => route.fulfill({ json: records }));
+  await page.goto('/plugins-mods');
+  await expect(page.getByRole('button', { name: 'WorldEdit' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lithium' })).toBeVisible();
+  await expect(page.getByText('Paper server')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Lithium' }).click();
+  await expect(page.getByRole('button', { name: 'Close details' })).toBeVisible();
+  const visible = await page.locator('main').innerText();
+  expect(visible).not.toContain('private-build-metadata');
+  expect(visible).not.toContain('a'.repeat(64));
 });
 
 test('reviews only the selected execution unit and discards confirmation on target change', async ({ page }) => {

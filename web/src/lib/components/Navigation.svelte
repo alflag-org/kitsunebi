@@ -6,7 +6,6 @@
   import Files from '@lucide/svelte/icons/files';
   import FolderTree from '@lucide/svelte/icons/folder-tree';
   import Layers from '@lucide/svelte/icons/layers';
-  import LayoutDashboard from '@lucide/svelte/icons/layout-dashboard';
   import Server from '@lucide/svelte/icons/server';
   import Settings2 from '@lucide/svelte/icons/settings-2';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
@@ -17,7 +16,7 @@
   export let onClose: (() => void) | undefined = undefined;
 
   const workspace = [
-    { name: 'Dashboard', icon: LayoutDashboard }, { name: 'Services', icon: Layers },
+    { name: 'Services', icon: Layers },
     { name: 'Execution units', icon: Server }, { name: 'Console', icon: SquareTerminal },
     { name: 'Files', icon: Files }, { name: 'Change sessions', icon: ClipboardList },
     { name: 'Operations', icon: Activity }
@@ -25,9 +24,9 @@
   const sections = [
     { name: 'Infrastructure', icon: Boxes, items: ['Clusters', 'Cluster revisions', 'Worlds', 'Proxy pools', 'Proxy instances', 'External endpoints'] },
     { name: 'Content', icon: FolderTree, items: ['Artifacts', 'Plugins / mods', 'Backups / restore'] },
-    { name: 'Governance', icon: Settings2, items: ['Access policies', 'Lifecycle / decisions', 'Audit'] }
+    { name: 'Governance', icon: Settings2, items: ['Access policies', 'Audit'] }
   ] satisfies { name: string; icon: typeof Boxes; items: Surface[] }[];
-  $: current = active === 'Service detail' ? 'Services' : active === 'File diff' ? 'Files' : active;
+  $: current = active === 'Dashboard' || active === 'Service detail' || active === 'Lifecycle / decisions' ? 'Services' : active === 'File diff' ? 'Files' : active;
 </script>
 
 {#if onClose}

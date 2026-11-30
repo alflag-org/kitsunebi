@@ -14,11 +14,11 @@ Use one system humanist sans family (`ui-sans-serif, system-ui, sans-serif`) wit
 
 ## Layout
 
-Desktop uses a persistent left navigation and a bounded content canvas with a right operations rail. Tablet uses master/detail. Mobile uses a drawer and single column without hiding core functions. Prefer tables, dividers, and definition lists over nested cards. Use 44px controls, `:focus-visible`, semantic landmarks, and a skip link.
+Desktop uses a persistent left navigation and a bounded content area. Tablet uses master/detail. Mobile uses a drawer and single column without hiding core functions. Prefer tables, dividers, and definition lists over nested cards. Use 44px controls, `:focus-visible`, semantic landmarks, and a skip link.
 
 ## Components
 
-Start the sidebar with navigation. Use a single page heading and place search and filters above their table. Reserve explanatory copy for decisions, errors, and recovery.
+Start the sidebar with navigation. Use a single page heading and place search and filters above their table. Put retry controls next to failed reads. Show operator-facing fields by default and keep identifiers in an explicit disclosure. Reserve explanatory copy for decisions, errors, and recovery.
 
 Shared primitives include navigation, status badges with text, data tables, detail rows, empty/error/loading states, change-session headers, and a danger confirmation dialog. Mutation controls always identify the target, impact, rollback availability, and request state.
 

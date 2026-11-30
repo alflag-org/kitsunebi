@@ -200,7 +200,7 @@ pub fn openapi_document() -> Value {
             "get": {
                 "operationId": "consoleRelay",
                 "summary": "Relay an authenticated console session",
-                "description": "WebSocket relay to the server-side ConsoleSession port. The browser never receives GameAP credentials, frames are bounded, and audit records contain only direction, size, and digest.",
+                "description": "Browsers offer kitsunebi.v1, optionally kitsunebi.v1.readonly, and a csrf.<token> subprotocol for commands. The relay selects kitsunebi.v1.readonly for a read-only grant when offered. Older clients receive kitsunebi.v1 with the same permission checks. GameAP credentials stay server-side. Frames are bounded and audit records contain only direction, size, and digest.",
                 "security": [{"cloudflareAccess": []}],
                 "x-permission": Permission::ConsoleRead.as_str(),
                 "x-permissions": [Permission::ConsoleRead.as_str(), Permission::ConsoleSend.as_str()],

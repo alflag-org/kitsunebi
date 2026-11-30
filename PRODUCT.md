@@ -6,26 +6,27 @@ product
 
 ## Users
 
-Platform administrators, operators, service maintainers, and auditors use Kitsunebi at a desktop workstation during routine operations and incident response. They need to understand the relationship between a Service, its ClusterRevision, Worlds, Execution Units, and External Endpoints, then make an explicit, reviewable change.
+Operators and maintainers use the web interface to find a Minecraft server, control its power, use its console, and inspect its files. Administrators and auditors use the controller API and CLI for change sessions, resource inventory, and operational records.
 
 ## Product Purpose
 
-Kitsunebi is the MCPlayNetwork control plane. It describes service intent and ownership while GameAP 4 runs Minecraft processes and provides low-level console and file capabilities. Operators should be able to observe desired versus observed state, prepare a change, inspect its diff and backup, verify the result, and accept or roll back it with an audit trail.
+Kitsunebi is the MCPlayNetwork management plane. GameAP 4 runs the servers and provides console and file access. The web interface presents the servers each operator can access. The controller owns service intent, permissions, change plans, verification, and audit history.
 
 ## Brand Personality
 
-Exact, calm, operational. The interface should reduce cognitive load under pressure and explain unknown or fail-closed states instead of hiding them.
+Use short labels, stock components, and a dark gray theme. If a request fails or its outcome is uncertain, tell the operator what happened and where to check.
 
 ## Anti-references
 
-Do not resemble a generic game-hosting panel, a GameAP link directory, Minecraft decoration, a full-screen terminal, a SaaS hero-metric page, or a dense grid of identical nested cards. Avoid automatic reconciliation and controls that imply an action without a real API operation behind them.
+Omit decorative branding, subtitles that repeat headings, activity counters, and routine refresh buttons.
 
 ## Design Principles
 
-- Keep service intent separate from execution infrastructure.
+- Open on the server list. Keep power, console, and files together under the selected server.
+- Show the observed state and impact when an operator reviews a power action.
+- Keep change planning, audit records, and resource inventory in the management API and CLI.
+- Read operational state from the controller. Keep server and file selections in the URL.
 - Make every mutation explicit, bounded, and reversible where possible.
-- Show hierarchy and evidence before offering an action.
-- Treat unknown capabilities and drift as explainable operational states.
 - Keep the management plane from becoming a dependency for running services.
 
 ## Accessibility & Inclusion

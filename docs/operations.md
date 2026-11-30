@@ -1,21 +1,24 @@
 # Operations
 
-## Find a service
+## Find a server
 
-The dashboard lists services by display name and current cluster. Select a
-lifecycle to filter the directory, or search by service name, key or cluster
-name. Open a service to inspect its configuration. **View execution units**
-lists the targets assigned to that service. Select a row to use that target in
-the lifecycle form. Switching targets discards the previous confirmation.
+Open **Servers** and select a server by name. Select **Power** for start,
+stop, and restart. Open **Console** and select **Connect** to view output. A
+command input appears when the controller grants permission to send commands.
+In **Files**, open a directory or select a file to preview it.
+Available file actions include downloading contents and comparing them with
+the recorded baseline. To change a file, stage its replacement through the
+change session API. Use the management API or CLI for resource inventory,
+change planning, recovery, and audit history.
 
 ## Routine lifecycle operations
 
-In Execution units or Change sessions, choose the named target and Start,
-Stop, or Restart, then review and confirm. Stop and restart disconnect players.
-The CLI uses the same server workflow: `kitsunebi server list`, followed by
-`kitsunebi server restart 'Service name / cluster-key'`. It asks for confirmation;
-`--yes` explicitly confirms an automated request. Duplicate names are rejected
-by the CLI rather than selecting an arbitrary binding.
+On the server’s **Power** tab, select **Start**, **Stop**, or **Restart**.
+Review the server name, observed running state, and impact before confirming.
+Stop and restart disconnect players. The CLI follows the same workflow. Run
+`kitsunebi server list`, then `kitsunebi server restart 'Service name / cluster-key'`.
+The CLI asks for confirmation and rejects ambiguous target names. Use `--yes`
+to confirm an automated request explicitly.
 File commands use the same target names, for example
 `kitsunebi files read 'Service name / cluster-key' --path server.properties`.
 
@@ -31,10 +34,9 @@ lifecycle permission. It never grants approval rights implicitly.
 The controller records the existing change and operation evidence, verifies
 provider state, and accepts only verified results. Repeating the same
 confirmation returns the stored operation and does not repeat a completed or
-failed provider mutation. A conflict requires inspecting operation history
-and preparing a newly confirmed change. A lost connection does not imply the
-provider operation failed. Advanced changes and explicit recovery remain in
-the expandable section of Change sessions.
+failed provider mutation. After a conflict or lost connection, use
+`kitsunebi operation list` or `GET /api/v1/operations` to check the outcome.
+A conflict requires a fresh plan and confirmation before executing another change.
 
 ## Change control
 
@@ -148,8 +150,8 @@ DNS/TCPShield/monitoring unavailability or external drift blocks acceptance.
 Backup and connection monitoring are optional configuration groups. Their
 absence does not block resource lists, status, files, or ordinary lifecycle
 operations. Authenticated `/api/v1/health/providers` reports each as
-`not_configured` or `configured`; configuration is not evidence of health or
-successful integration. The backup and proxy screens show missing configuration.
+`not_configured` or `configured`. Verify provider health separately before
+relying on an integration.
 
 Backup-required operations still need verified backup evidence. Proxy rollout
 requires configured connection monitoring before any rollout effects and fresh

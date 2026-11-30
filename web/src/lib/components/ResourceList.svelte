@@ -6,6 +6,7 @@
   import StateMessage from './StateMessage.svelte';
 
   export let title: string;
+  export let showHeading = true;
   export let description = '';
   export let resources: JsonObject[] = [];
   export let loading = false;
@@ -29,9 +30,11 @@
 </script>
 
 <section class="panel resource-list" aria-label={title}>
-  <div class="panel-head"><div><h2>{title}</h2>{#if description}<p>{description}</p>{/if}</div>
-    {#if !loading && !error}<span class="number-note" title={endpoint}>{resources.length} {resources.length === 1 ? 'record' : 'records'}</span>{/if}
-  </div>
+  {#if showHeading}
+    <div class="panel-head"><div><h2>{title}</h2>{#if description}<p>{description}</p>{/if}</div>
+      {#if !loading && !error}<span class="number-note" title={endpoint}>{resources.length} {resources.length === 1 ? 'record' : 'records'}</span>{/if}
+    </div>
+  {/if}
   {#if loading}<p class="section-state" role="status">Loading records…</p>
   {:else if error}<StateMessage kind="error" title={unsupported ? 'Capability unavailable' : 'Unable to load records'} detail={error} />
   {:else if !resources.length}<p class="section-state">No records in your access scope.</p>

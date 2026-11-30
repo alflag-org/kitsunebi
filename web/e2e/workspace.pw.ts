@@ -33,9 +33,14 @@ test('searches real service names and clusters, filters lifecycle and opens a re
   await expect(page.getByText('2 instances')).toBeVisible();
   await expect(page.getByText('Editing', { exact: true })).toBeVisible();
   await expect(page.getByText(/finished|accepted/i)).toHaveCount(0);
-  await page.getByRole('button', { name: 'Maintenance 1' }).click();
+  await page.getByRole('combobox', { name: 'Filter by lifecycle' }).selectOption('Maintenance');
   await expect(directory.getByRole('row')).toHaveCount(2);
   await expect(directory.getByRole('link', { name: /Creative/ })).toBeVisible();
+  const refresh = page.waitForResponse('**/api/v1/services');
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await refresh;
+  await expect(page.getByRole('combobox', { name: 'Filter by lifecycle' })).toHaveValue('Maintenance');
+  await expect(directory.getByRole('row')).toHaveCount(2);
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await page.getByRole('searchbox').fill('survival-main');
   await expect(directory.getByRole('row')).toHaveCount(2);

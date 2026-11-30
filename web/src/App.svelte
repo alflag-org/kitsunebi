@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Menu from '@lucide/svelte/icons/menu';
-  import PanelLeft from '@lucide/svelte/icons/panel-left';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Navigation from './lib/components/Navigation.svelte';
   import ServiceOverview from './lib/components/ServiceOverview.svelte';
@@ -25,10 +24,13 @@
   let mounted = false;
   let drawer: HTMLDialogElement;
   let unitBusy = false;
+  let serviceOverview: ServiceOverview;
+  let overviewBusy = true;
   const endpoints: Record<string, string> = {
     Dashboard: '/services', Services: '/services', 'Service detail': '/services', Clusters: '/clusters', 'Cluster revisions': '/cluster-revisions', 'Execution units': '/execution-units', Worlds: '/worlds', 'Proxy pools': '/proxy-pools', 'Proxy instances': '/proxy-instances', 'External endpoints': '/endpoints', Console: '/execution-units', Files: '/execution-units', 'File diff': '/execution-units', Artifacts: '/artifacts', 'Plugins / mods': '/artifacts?kind=plugin', 'Change sessions': '/change-sessions', Operations: '/operations', 'Backups / restore': '/backups', 'Access policies': '/access-policies', 'Lifecycle / decisions': '/services', Audit: '/audit-events'
   };
   let active: Surface = initialActive;
+  $: directoryView = active === 'Dashboard' || active === 'Services';
   let loading = true;
   let error = '';
   let activeUnsupported = false;
@@ -247,20 +249,23 @@
     <Navigation {active} onClose={() => drawer.close()} />
   </dialog>
   <main id="main" class="main" tabindex="-1">
-    <header class="topbar">
-      <button class="menu icon-control" aria-label="Open navigation" aria-haspopup="dialog" onclick={() => drawer.showModal()}><Menu size={20} /></button>
-      <div class="crumb"><PanelLeft size={16} /><span>MCPlayNetwork</span><b>/</b><strong>{active}</strong></div>
-      <div class="controller-status"><i class="status-dot {controllerState === 'unreachable' ? 'bad' : stateTone(controllerState)}"></i>Controller <strong>{controllerState}</strong></div>
-    </header>
     <div class="content">
-      {#if sessionError}<StateMessage kind="error" title="Authenticated session unavailable" detail={sessionError} />{/if}
-      {#if active === 'Dashboard' || active === 'Services'}
-        {#key active}<ServiceOverview overview={active === 'Dashboard'} onRefreshHealth={observeHealth} />{/key}
-      {:else}
-        <div class="page-heading">
-          <h1>{active === 'Service detail' && detailResource ? resourceLabel(detailResource) : active}</h1>
-          <button class="quiet" onclick={loadActive} disabled={loading || unitBusy}><RefreshCw size={15} />{loading ? 'Refreshing…' : 'Refresh'}</button>
+      <header class="page-heading">
+        <div class="page-title">
+          <button class="menu icon-control" aria-label="Open navigation" aria-haspopup="dialog" onclick={() => drawer.showModal()}><Menu size={20} /></button>
+          <h1>{active === 'Dashboard' ? 'Service overview' : active === 'Service detail' && detailResource ? resourceLabel(detailResource) : active}</h1>
         </div>
+        <div class="heading-actions">
+          <span class="controller-status"><i class="status-dot {controllerState === 'unreachable' ? 'bad' : stateTone(controllerState)}"></i>Controller <strong>{controllerState}</strong></span>
+          <button class="quiet" onclick={() => directoryView ? serviceOverview.refresh() : loadActive()} disabled={directoryView ? overviewBusy : loading || unitBusy}>
+            <RefreshCw size={15} />{(directoryView ? overviewBusy : loading) ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
+      </header>
+      {#if sessionError}<StateMessage kind="error" title="Authenticated session unavailable" detail={sessionError} />{/if}
+      {#if directoryView}
+        {#key active}<ServiceOverview overview={active === 'Dashboard'} bind:this={serviceOverview} bind:busy={overviewBusy} onRefreshHealth={observeHealth} />{/key}
+      {:else}
         {#if active === 'Backups / restore' && integrationStatus.backup === 'not_configured'}
           <StateMessage title="Backup provider not configured" detail="Backup creation and restore are unavailable." />
         {:else if ['Proxy pools', 'Proxy instances'].includes(active) && integrationStatus.monitoring === 'not_configured'}
@@ -304,6 +309,7 @@
         {:else}
           {#if active === 'Lifecycle / decisions'}<a class="rail-link" href={surfacePath('Change sessions')}>Plan a lifecycle transition →</a>{/if}
           <ResourceList title={active === 'Service detail' || active === 'Lifecycle / decisions' ? 'Services' : active}
+            showHeading={active === 'Service detail' || active === 'Lifecycle / decisions'}
             {resources} {loading} {error} unsupported={activeUnsupported} selectedId={selectedResourceId}
             linkServices={active === 'Service detail' || active === 'Lifecycle / decisions'} onSelect={(id) => selectedResourceId = id} />
           {#if selectedRecord}<ResourceDetail title="Selected record" resource={selectedRecord} onBack={() => selectedResourceId = ''} />{/if}

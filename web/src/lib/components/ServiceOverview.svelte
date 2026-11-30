@@ -1,13 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import ArrowRight from '@lucide/svelte/icons/arrow-right';
-  import Check from '@lucide/svelte/icons/check';
-  import ClipboardList from '@lucide/svelte/icons/clipboard-list';
-  import GitBranch from '@lucide/svelte/icons/git-branch';
-  import Layers from '@lucide/svelte/icons/layers';
-  import Network from '@lucide/svelte/icons/network';
-  import Plus from '@lucide/svelte/icons/plus';
-  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Search from '@lucide/svelte/icons/search';
   import { api, collection, resourceLabel, resourceValue } from '../api';
   import { servicePath, surfacePath } from '../navigation';
@@ -24,7 +17,7 @@
   let sessions: List | undefined;
   let pools: List | undefined;
   let request: AbortController | undefined;
-  let busy = true;
+  export let busy = true;
   let observed = '';
   let query = '';
   let filter = '';
@@ -38,7 +31,7 @@
       : { items: collection(result.data) };
   }
 
-  async function refresh() {
+  export async function refresh() {
     request?.abort();
     const controller = new AbortController();
     request = controller;
@@ -92,39 +85,23 @@
   $: openSessions = (sessions?.items ?? []).filter((item) => activeStates.has(String(item.state ?? '').toLowerCase()));
 </script>
 
-<div class="page-heading overview-heading">
-  <div><h1>{overview ? 'Service overview' : 'Services'}</h1><p class="lede">{overview ? 'Service lifecycle, cluster assignments and changes in progress.' : 'Find a service and inspect its current configuration.'}</p></div>
-  <div class="heading-actions">
-    <button class="quiet" onclick={refresh} disabled={busy}><RefreshCw size={15} />{busy ? 'Refreshing…' : 'Refresh'}</button>
-    {#if overview}<a class="primary" href={surfacePath('Change sessions')}><Plus size={16} />Plan a change</a>{/if}
-  </div>
-</div>
-
 <div class="overview-layout" class:directory-only={!overview}>
-  <section class="directory panel" aria-labelledby="directory-title">
-    <div class="directory-intro">
-      <div class="section-title"><Layers size={19} /><h2 id="directory-title">Service directory</h2></div>
-      {#if services && !services.error}<span class="number-note">{all.length} {all.length === 1 ? 'service' : 'services'}</span>{/if}
-    </div>
+  <section class="directory panel" aria-label="Service directory">
+    {#if overview}<h2 class="directory-heading">Services</h2>{/if}
     {#if !services}<p class="section-state" role="status">Loading services…</p>
     {:else if services.error}<StateMessage kind="error" title="Services unavailable" detail={services.error} />
     {:else if !all.length}<p class="section-state">No services in your access scope.</p>
     {:else}
-      <div class="lifecycle-strip">
-        <h3>Service lifecycle</h3>
-        <div class="phase-track" aria-hidden="true">
-          {#each groups as group}<span class={'phase-' + tone(group.name)} style:flex-grow={group.count}></span>{/each}
-        </div>
-        <div class="phase-filters" aria-label="Filter by lifecycle" role="group">
-          {#each groups as group}
-            <button aria-pressed={filter === group.name} onclick={() => filter = filter === group.name ? '' : group.name}>
-              <i class={'phase-dot phase-' + tone(group.name)}></i>{group.name}<b>{group.count}</b>
-            </button>
-          {/each}
-        </div>
-      </div>
       <div class="directory-tools">
-        <label class="search-box"><Search size={16} /><span class="sr-only">Search services</span><input type="search" placeholder="Search services or clusters" bind:value={query} /></label>
+        <label class="search-box"><Search size={16} /><span class="sr-only">Search by service or cluster</span><input type="search" placeholder="Search services" bind:value={query} /></label>
+        <label class="lifecycle-filter">
+          <span class="sr-only">Filter by lifecycle</span>
+          <select bind:value={filter}>
+            <option value="">All lifecycles</option>
+            {#each groups as group}<option value={group.name}>{group.name} ({group.count})</option>{/each}
+            {#if filter && !groups.some((group) => group.name === filter)}<option value={filter}>{filter} (0)</option>{/if}
+          </select>
+        </label>
         {#if term || filter}<button class="text-link" onclick={() => { query = ''; filter = ''; }}>Clear filters</button>{/if}
       </div>
       {#if clusters?.error}<StateMessage kind="error" title="Cluster names unavailable" detail={clusters.error} />{/if}
@@ -133,7 +110,7 @@
           <thead><tr><th scope="col">Service</th><th scope="col">Current cluster</th><th scope="col">Lifecycle</th></tr></thead>
           <tbody>{#each matches as item}
             <tr>
-              <td><a class="service-link" href={servicePath(String(item.id))}><strong>{resourceLabel(item)}</strong>{#if item.key && item.key !== resourceLabel(item)}<small>{item.key}</small>{/if}</a>
+              <td><a class="service-link" href={servicePath(String(item.id))}><strong>{resourceLabel(item)}</strong>{#if item.key && String(item.key).toLowerCase() !== resourceLabel(item).toLowerCase()}<small>{item.key}</small>{/if}</a>
                 {#if driftState(item) === 'drift'}<small class="drift-label">Drift detected</small>{/if}
               </td>
               <td><span class="cluster-ref">{item.current_cluster ? (clusterNames.get(String(item.current_cluster)) ?? (clusters ? 'Name unavailable' : 'Loading…')) : item.current_cluster === null ? 'Unassigned' : 'Unknown'}</span></td>
@@ -143,26 +120,24 @@
         </table>
       {:else}<p class="section-state" role="status">No services match these filters.</p>{/if}
     {/if}
-    {#if services && !services.error && all.length}<div class="directory-foot"><span>{matches.length} of {all.length} shown</span>{#if observed}<span>Checked {observed}</span>{/if}</div>{/if}
+    {#if services && !services.error && all.length}<div class="directory-foot"><span>{term || filter ? `${matches.length} of ${all.length}` : all.length} {all.length === 1 ? 'service' : 'services'}</span>{#if observed}<span>Checked {observed}</span>{/if}</div>{/if}
   </section>
 
   {#if overview}
     <aside class="overview-rail" aria-label="Related operations">
       <section class="rail-section">
-        <div class="section-title"><ClipboardList size={18} /><h2>Active changes</h2></div>
+        <h2><a class="rail-heading" href={surfacePath('Change sessions')}>Active changes <ArrowRight size={15} /></a></h2>
         {#if !sessions}<p class="rail-note">Loading changes…</p>
         {:else if sessions.error}<StateMessage kind="error" title="Changes unavailable" detail={sessions.error} />
-        {:else if !openSessions.length}<p class="rail-note"><Check size={15} />No active change sessions.</p>
-        {:else}<ul>{#each openSessions as item}<li><GitBranch size={16} /><div><strong>{clusterNames.get(String(item.target_cluster ?? item.cluster_id)) ?? resourceLabel(item)}</strong><small>{item.state}</small></div></li>{/each}</ul>{/if}
-        <a class="rail-link" href={surfacePath('Change sessions')}>Change sessions <ArrowRight size={15} /></a>
+        {:else if !openSessions.length}<p class="rail-note">No active changes.</p>
+        {:else}<ul>{#each openSessions as item}<li><strong>{clusterNames.get(String(item.target_cluster ?? item.cluster_id)) ?? resourceLabel(item)}</strong><small>{item.state}</small></li>{/each}</ul>{/if}
       </section>
       <section class="rail-section">
-        <div class="section-title"><Network size={18} /><h2>Proxy pools</h2></div>
+        <h2><a class="rail-heading" href={surfacePath('Proxy pools')}>Proxy pools <ArrowRight size={15} /></a></h2>
         {#if !pools}<p class="rail-note">Loading pools…</p>
         {:else if pools.error}<StateMessage kind="error" title="Proxy pools unavailable" detail={pools.error} />
         {:else if !pools.items.length}<p class="rail-note">No proxy pools in your access scope.</p>
-        {:else}<ul>{#each pools.items as pool}<li><Network size={16} /><div><strong>{resourceLabel(pool)}</strong><small>{Array.isArray(pool.instances) ? `${pool.instances.length} ${pool.instances.length === 1 ? 'instance' : 'instances'}` : 'Membership unknown'}</small></div></li>{/each}</ul>{/if}
-        <a class="rail-link" href={surfacePath('Proxy pools')}>View proxy pools <ArrowRight size={15} /></a>
+        {:else}<ul>{#each pools.items as pool}<li><strong>{resourceLabel(pool)}</strong><small>{Array.isArray(pool.instances) ? `${pool.instances.length} ${pool.instances.length === 1 ? 'instance' : 'instances'}` : 'Membership unknown'}</small></li>{/each}</ul>{/if}
       </section>
     </aside>
   {/if}

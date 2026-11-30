@@ -18,7 +18,9 @@ Desktop uses a persistent left navigation and a bounded content canvas with a ri
 
 ## Components
 
-Shared primitives include navigation, breadcrumbs, status badges with text, data tables, detail rows, empty/error/loading states, change-session headers, and a danger confirmation dialog. Mutation controls always identify the target, impact, rollback availability, and request state.
+Start the sidebar with navigation. Use a single page heading and place search and filters above their table. Reserve explanatory copy for decisions, errors, and recovery.
+
+Shared primitives include navigation, status badges with text, data tables, detail rows, empty/error/loading states, change-session headers, and a danger confirmation dialog. Mutation controls always identify the target, impact, rollback availability, and request state.
 
 ## Motion
 

@@ -101,7 +101,7 @@
               {protectedMetadata ? 'Secret metadata is protected. File contents are hidden.' : selectedClassification.toLowerCase() === 'secret' ? 'Secret file contents are hidden.' : 'This file classification is read-only.'}
             </p>
           {/if}
-          <textarea bind:value={content} aria-label="File content" rows="18" spellcheck="false" disabled={readOnlyClassification}></textarea>
+          <textarea bind:value={content} aria-label="File content" rows="18" spellcheck="false" readonly={readOnlyClassification}></textarea>
           <div class="editor-actions">
             <button class="quiet" onclick={showDiff}>View diff</button>
             <button class="quiet" onclick={download} disabled={selectedClassification.toLowerCase() === 'secret'}>Download</button>

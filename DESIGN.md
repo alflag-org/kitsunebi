@@ -2,11 +2,11 @@
 
 ## Direction
 
-An operational instrument for a bright desktop workstation: clear paper-white surfaces, disciplined dividers, and one oxidized-teal signal color. The visual system is quiet enough for incident response, with rust-copper reserved for selected or cautionary decisions.
+Operators work in a dark-gray workspace. Keep the navigation and tables compact. Use brighter surfaces for table headers and selected rows, and a darker inset for fields, file contents, and console output.
 
 ## Color
 
-Use OKLCH tokens. Primary: `oklch(0.450 0.086 170)`. Body background is pure white; surfaces are cool near-white neutrals; ink is near-black low-chroma teal. Semantic green, amber, and red only describe actual state. Keep contrast at WCAG AA.
+Use the shared tokens in `web/src/styles.css`. The canvas is graphite (`#191a1c`) with charcoal panels (`#222326`) and off-white text (`#eceef1`). Use pale blue (`#a5c1ea`) for links, primary actions, focus rings, and selection indicators. Pair status colors with text. Native controls follow the dark color scheme. Maintain WCAG AA contrast.
 
 ## Typography
 

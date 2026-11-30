@@ -18,7 +18,7 @@ Exact, calm, operational. The interface should reduce cognitive load under press
 
 ## Anti-references
 
-Do not resemble a generic game-hosting panel, a GameAP link directory, Minecraft decoration, a dark terminal dashboard, a SaaS hero-metric page, or a dense grid of identical nested cards. Avoid automatic reconciliation and controls that imply an action without a real API operation behind them.
+Do not resemble a generic game-hosting panel, a GameAP link directory, Minecraft decoration, a full-screen terminal, a SaaS hero-metric page, or a dense grid of identical nested cards. Avoid automatic reconciliation and controls that imply an action without a real API operation behind them.
 
 ## Design Principles
 

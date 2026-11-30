@@ -1,22 +1,112 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-  import { wsUrl } from '../api';
-  export let selectedUnitId = '';
-  export let csrfToken = '';
-  export let onUnitChange: (id: string) => void = () => {};
-  export let unsupported = false;
-  let socket: WebSocket | undefined; let command = ''; let connection: 'idle' | 'connecting' | 'connected' | 'closed' | 'error' = 'idle'; let message = ''; let frames: string[] = [];
-  function connect() { close(); if (!selectedUnitId) { message = 'Select an Execution Unit before opening its console.'; return; } if (unsupported) { message = 'Console capability is unavailable for this execution unit.'; return; } if (!csrfToken) { message = 'Console commands are disabled until the authenticated session provides CSRF material.'; return; } connection = 'connecting'; message = ''; frames = []; socket = new WebSocket(wsUrl(`/execution-units/${encodeURIComponent(selectedUnitId)}/console`), ['kitsunebi.v1', `csrf.${csrfToken}`]); socket.onopen = () => { if (socket?.protocol !== 'kitsunebi.v1') { message = 'Console relay negotiated an unexpected protocol.'; socket?.close(1002, 'protocol mismatch'); return; } connection = 'connected'; }; socket.onmessage = (event) => { frames = [...frames.slice(-199), typeof event.data === 'string' ? event.data : '[binary frame]']; }; socket.onerror = () => { connection = 'error'; message = 'Console relay unavailable. Kitsunebi did not expose a GameAP credential to the browser.'; }; socket.onclose = () => { if (connection !== 'error') connection = 'closed'; socket = undefined; }; }
-  function send() { if (!socket || connection !== 'connected' || !command.trim()) return; socket.send(command); frames = [...frames, `> ${command}`]; command = ''; }
-  function close() { socket?.close(); socket = undefined; if (connection === 'connected' || connection === 'connecting') connection = 'closed'; }
-  onDestroy(close);
+  import { onDestroy, tick } from 'svelte';
+  import { session, wsUrl } from '../api';
+  import { operatorError } from '../errors';
+
+  export let unitId: string;
+  const commandProtocol = 'kitsunebi.v1';
+  const readOnlyProtocol = 'kitsunebi.v1.readonly';
+  let handshake: AbortController | undefined;
+
+  let socket: WebSocket | undefined;
+  let output: HTMLTextAreaElement;
+  let lines: string[] = [];
+  let error = '';
+  $: connected = Boolean(socket && socket.readyState === WebSocket.OPEN);
+  $: writable = connected && socket?.protocol === commandProtocol;
+
+  async function append(line: string) {
+    const atEnd = !output || output.scrollHeight - output.scrollTop - output.clientHeight <= 4;
+    lines = [...lines.slice(-199), line];
+    if (atEnd) {
+      await tick();
+      if (output) output.scrollTop = output.scrollHeight;
+    }
+  }
+
+  async function connect() {
+    if (!unitId || socket || handshake) return;
+    const controller = new AbortController();
+    handshake = controller;
+    error = '';
+    lines = [];
+    let relay: WebSocket;
+    try {
+      const result = await session(controller.signal);
+      if (controller.signal.aborted) return;
+      if (result.error) { error = operatorError(result.error); return; }
+      if (!result.data?.csrf_token) { error = 'Console session unavailable.'; return; }
+      relay = new WebSocket(wsUrl(`/execution-units/${encodeURIComponent(unitId)}/console`), [commandProtocol, readOnlyProtocol, `csrf.${result.data.csrf_token}`]);
+    } catch {
+      if (!controller.signal.aborted) error = 'Could not open the console connection.';
+      return;
+    } finally {
+      if (handshake === controller) handshake = undefined;
+    }
+    socket = relay;
+    relay.onopen = () => {
+      if (socket !== relay) return;
+      if (relay.protocol !== commandProtocol && relay.protocol !== readOnlyProtocol) {
+        error = 'The server could not open a console session.';
+        disconnect();
+        return;
+      }
+      socket = relay;
+    };
+    relay.onmessage = (event) => {
+      if (socket === relay) void append(typeof event.data === 'string' ? event.data : '[Binary output]');
+    };
+    relay.onerror = () => {
+      if (socket === relay) error = 'The console connection failed.';
+    };
+    relay.onclose = () => {
+      if (socket !== relay) return;
+      socket = undefined;
+      if (!error) error = 'Console connection closed. Connect again to resume.';
+    };
+  }
+
+  function disconnect() {
+    handshake?.abort();
+    handshake = undefined;
+    const relay = socket;
+    socket = undefined;
+    relay?.close();
+  }
+
+  function send(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
+    event.preventDefault();
+    const command = String(new FormData(event.currentTarget).get('command') ?? '');
+    if (!socket || socket.readyState !== WebSocket.OPEN || socket.protocol !== commandProtocol || !command.trim()) return;
+    try {
+      socket.send(command);
+      event.currentTarget.reset();
+    } catch {
+      error = 'Could not send the command. Reconnect to try again.';
+      disconnect();
+    }
+  }
+
+  onDestroy(disconnect);
 </script>
 
-<section class="console-workspace" aria-labelledby="console-title">
-  <div class="change-intro"><div><p class="eyebrow">Brokered WebSocket</p><h2 id="console-title">Console</h2><p>Commands travel through Kitsunebi to the execution backend. GameAP credentials never enter this page.</p></div><span class="endpoint-label">/api/v1/execution-units/&#123;id&#125;/console</span></div>
-  {#if unsupported}<div class="state-message info" role="status"><span class="state-mark">·</span><div><strong>Console disabled by API capability</strong><span>The controller does not expose console access for this scope.</span></div></div>{/if}
-  <div class="console-toolbar"><label>Execution Unit<input value={selectedUnitId} oninput={(event) => onUnitChange(event.currentTarget.value)} placeholder="Execution Unit id" autocomplete="off" /></label><span class="stream-state"><span class="status-dot {connection === 'connected' ? 'good' : connection === 'error' ? 'bad' : 'neutral'}"></span>{connection}</span><button class="quiet" onclick={connect} disabled={connection === 'connecting' || unsupported}>Connect</button><button class="quiet" onclick={close} disabled={!socket}>Disconnect</button></div>
-  {#if message}<div class="state-message error" role="alert"><span class="state-mark">!</span><div><strong>Console not available</strong><span>{message}</span></div></div>{/if}
-  <div class="console-screen" aria-live="polite">{#if frames.length === 0}<span class="console-empty">No console frames received.</span>{:else}{#each frames as frame}<pre>{frame}</pre>{/each}{/if}</div>
-  <div class="command-bar"><label class="sr-only" for="command">Command</label><input id="command" bind:value={command} onkeydown={(event) => event.key === 'Enter' && send()} placeholder="Send a command" disabled={connection !== 'connected'} /><button class="primary" onclick={send} disabled={connection !== 'connected' || !command.trim()}>Send</button></div>
+<section class="vstack gap-3" aria-label="Server console">
+  <div class="d-flex align-items-center gap-3">
+    <span class="text-body-secondary" role="status">{connected ? writable ? 'Connected' : 'Read-only' : socket || handshake ? 'Connecting…' : 'Disconnected'}</span>
+    {#if socket || handshake}
+      <button type="button" class="btn btn-secondary" onclick={disconnect}>Disconnect</button>
+    {:else}
+      <button type="button" class="btn btn-primary" onclick={connect} disabled={!unitId}>Connect</button>
+    {/if}
+  </div>
+  {#if error}<div class="alert alert-danger mb-0" role="alert">{error}</div>{/if}
+  <textarea bind:this={output} class="form-control font-monospace bg-body-tertiary" rows="15" readonly
+    aria-label="Console output" placeholder="No output." value={lines.join('\n')}></textarea>
+  {#if writable}
+    <form class="input-group" onsubmit={send}>
+      <label class="visually-hidden" for="command">Command</label>
+      <input class="form-control font-monospace" id="command" name="command" placeholder="Send a command" autocomplete="off" required />
+      <button class="btn btn-primary" type="submit">Send</button>
+    </form>
+  {/if}
 </section>

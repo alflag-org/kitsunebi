@@ -1,52 +1,140 @@
 <script lang="ts">
-  import { api, resourceLabel } from '../api';
-  import type { JsonObject, Operation } from '../types';
-  export let units: JsonObject[] = [];
-  export let csrfToken = '';
-  type Preview = { session_id: string; plan_id: string; plan_hash: string; action: string; target_name: string; running: boolean; impact: string; expires_at: number };
-  let unit = '';
-  let action = 'restart';
-  let preview: Preview | undefined;
-  let result: Operation | undefined;
-  let key = '';
-  let busy = false;
+  import { onDestroy } from 'svelte';
+  import { api, session } from '../api';
+  import { operatorError } from '../errors';
+  import type { Operation } from '../types';
+
+  export let unitId: string;
+
+  const actions = { start: 'Start', stop: 'Stop', restart: 'Restart' } as const;
+  type Action = keyof typeof actions;
+  type Preview = {
+    session_id: string;
+    plan_id: string;
+    plan_hash: string;
+    action: Action;
+    target_name: string;
+    running: boolean;
+    impact: string;
+    expires_at: number;
+  };
+
+  let confirmation: { unit: string; preview: Preview; key: string; csrfToken: string } | undefined;
+  let resultStatus = '';
   let error = '';
-  $: if (!units.some((value) => String(value.id) === unit)) { unit = String(units[0]?.id ?? ''); preview = undefined; }
-  function reset() { preview = undefined; result = undefined; error = ''; }
-  function headers(id: string) { return { 'X-CSRF-Token': csrfToken, 'Idempotency-Key': id }; }
-  async function prepare() {
-    if (busy || !unit || !csrfToken) return;
-    busy = true; reset();
-    try {
-      const response = await api<Preview>(`/execution-units/${encodeURIComponent(unit)}/lifecycle/prepare`, { method: 'POST', headers: headers(crypto.randomUUID()), body: JSON.stringify({ action }) });
-      if (response.error) error = [403, 404].includes(response.error.status) ? 'The target is unavailable or you lack the lifecycle, planning, approval, execution, verification or acceptance permission.' : response.error.message;
-      else { preview = response.data; key = crypto.randomUUID(); }
-    } finally { busy = false; }
+  let busy = false;
+  let timer: ReturnType<typeof setTimeout>;
+  let disposed = false;
+
+  function clearConfirmation() {
+    clearTimeout(timer);
+    confirmation = undefined;
   }
-  async function execute() {
-    if (busy || !preview || !csrfToken) return;
-    busy = true; error = '';
+
+  function expire() {
+    clearConfirmation();
+    error = 'The confirmation expired. Review the operation again.';
+  }
+
+  function headers(key: string, csrfToken: string) {
+    return { 'X-CSRF-Token': csrfToken, 'Idempotency-Key': key };
+  }
+
+  async function prepare(action: Action) {
+    if (disposed || busy || !unitId) return;
+    const target = unitId;
+    busy = true;
+    clearConfirmation();
+    resultStatus = '';
+    error = '';
     try {
-      const response = await api<Operation>(`/change-sessions/${encodeURIComponent(preview.session_id)}/execute-lifecycle`, { method: 'POST', headers: headers(key), body: JSON.stringify({ plan_id: preview.plan_id, plan_hash: preview.plan_hash }) });
+      const auth = await session();
+      if (disposed || target !== unitId) return;
+      if (auth.error || !auth.data?.csrf_token) {
+        error = auth.error ? operatorError(auth.error) : 'The operator session is unavailable.';
+        return;
+      }
+      const csrfToken = auth.data.csrf_token;
+      const response = await api<Preview>(`/execution-units/${encodeURIComponent(target)}/lifecycle/prepare`, {
+        method: 'POST', headers: headers(crypto.randomUUID(), csrfToken), body: JSON.stringify({ action })
+      });
+      if (disposed || target !== unitId) return;
       if (response.error) {
-        error = response.error.status === 409 ? 'The confirmed state changed or the operation could not be verified. Inspect operation history before preparing another change.' : `${response.error.message}. Inspect operation history before retrying.`;
-        if (response.error.status === 409) preview = undefined;
-      } else result = response.data;
-    } finally { busy = false; }
+        error = operatorError(response.error);
+        return;
+      }
+      const preview = response.data;
+      if (!preview?.session_id || !preview.plan_id || !preview.plan_hash || !preview.target_name ||
+          preview.action !== action || typeof preview.running !== 'boolean' || !Number.isFinite(preview.expires_at)) {
+        error = 'The controller did not confirm the requested operation.';
+        return;
+      }
+      const remaining = preview.expires_at * 1000 - Date.now();
+      if (remaining <= 0) { expire(); return; }
+      confirmation = { unit: target, preview, key: crypto.randomUUID(), csrfToken };
+      timer = setTimeout(expire, remaining);
+    } finally {
+      busy = false;
+    }
   }
+
+  async function execute(review: NonNullable<typeof confirmation>) {
+    if (disposed || busy || review !== confirmation || review.unit !== unitId) return;
+    const { unit, preview, key, csrfToken } = review;
+    if (Date.now() >= preview.expires_at * 1000) { expire(); return; }
+    busy = true;
+    clearTimeout(timer);
+    error = '';
+    try {
+      const response = await api<Operation>(`/change-sessions/${encodeURIComponent(preview.session_id)}/execute-lifecycle`, {
+        method: 'POST', headers: headers(key, csrfToken),
+        body: JSON.stringify({ plan_id: preview.plan_id, plan_hash: preview.plan_hash })
+      });
+      if (disposed || unit !== unitId) return;
+      clearConfirmation();
+      if (response.error) {
+        error = `${operatorError(response.error)} Check the operation with the CLI before retrying.`;
+      } else if (response.data?.id && typeof response.data.status === 'string' && response.data.status) {
+        resultStatus = response.data.status;
+      } else {
+        error = 'The result could not be confirmed. Check the operation with the CLI before retrying.';
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  onDestroy(() => { disposed = true; clearConfirmation(); });
 </script>
 
-<section class="panel" aria-labelledby="lifecycle-title">
-  <h2 id="lifecycle-title">Start, stop or restart</h2>
-  <div class="file-toolbar">
-    <label>Target<select bind:value={unit} onchange={reset} disabled={busy}>{#each units as item}<option value={String(item.id)}>{resourceLabel(item)}</option>{/each}</select></label>
-    <label>Operation<select bind:value={action} onchange={reset} disabled={busy}><option value="start">Start</option><option value="stop">Stop</option><option value="restart">Restart</option></select></label>
-    <button class="quiet" onclick={prepare} disabled={busy || !unit || !csrfToken}>Review operation</button>
-  </div>
-  {#if preview && !result}
-    <div class="panel-head"><div><h3>{preview.target_name}</h3><p>Currently {preview.running ? 'running' : 'stopped'}. {preview.impact}</p></div></div>
-    <button class="primary" onclick={execute} disabled={busy || Date.now() >= preview.expires_at * 1000}>{busy ? 'Executing…' : `Confirm ${preview.action}`}</button>
+<section aria-label="Power">
+  {#if confirmation && confirmation.unit === unitId}
+    {@const review = confirmation}
+    <div class="card">
+      <div class="card-body">
+        <h2 class="h5 card-title">{actions[confirmation.preview.action]} {confirmation.preview.target_name}?</h2>
+        <p class="card-text">Currently {confirmation.preview.running ? 'running' : 'stopped'}. {confirmation.preview.impact}</p>
+        <div class="d-flex flex-wrap gap-2">
+          <button type="button" class="btn btn-primary" disabled={busy} onclick={() => execute(review)}>
+            {busy ? 'Executing…' : `Confirm ${confirmation.preview.action}`}
+          </button>
+          <button type="button" class="btn btn-secondary" disabled={busy} onclick={clearConfirmation}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  {:else}
+    <div class="d-flex flex-wrap gap-2" role="group" aria-label="Power controls">
+      {#each Object.entries(actions) as [key, label]}
+        <button type="button" class="btn btn-secondary" disabled={busy || !unitId}
+          onclick={() => prepare(key as Action)}>{label}</button>
+      {/each}
+    </div>
+    {#if busy}<p class="text-body-secondary mt-3" role="status">Preparing confirmation…</p>{/if}
   {/if}
-  {#if result}<p role="status">Operation {result.status === 'accepted' ? 'completed and verified' : result.status}.</p><p>View the recorded evidence in Operations.</p>{/if}
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if resultStatus}
+    <p class="alert alert-secondary mt-3" role="status">Operation {resultStatus}.</p>
+  {/if}
+  {#if error}
+    <div class="alert alert-warning mt-3" role="alert">{error}</div>
+  {/if}
 </section>

@@ -1,5 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const port = Number(process.env.KITSUNEBI_E2E_PORT ?? 4173);
+const localURL = `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: './e2e',
   testMatch: '**/*.pw.ts',
@@ -8,7 +11,7 @@ export default defineConfig({
   fullyParallel: false,
   reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'list',
   use: {
-    baseURL: process.env.KITSUNEBI_E2E_URL ?? 'http://127.0.0.1:4173',
+    baseURL: process.env.KITSUNEBI_E2E_URL ?? localURL,
     channel: process.env.KITSUNEBI_E2E_CHROMIUM_EXECUTABLE ? undefined : 'chrome',
     launchOptions: { executablePath: process.env.KITSUNEBI_E2E_CHROMIUM_EXECUTABLE },
     trace: 'retain-on-failure',
@@ -16,8 +19,8 @@ export default defineConfig({
     ...devices['Desktop Chrome']
   },
   webServer: {
-    command: 'npm run dev -- --host 127.0.0.1 --port 4173',
-    url: 'http://127.0.0.1:4173',
+    command: `npm run dev -- --host 127.0.0.1 --port ${port} --strictPort`,
+    url: localURL,
     reuseExistingServer: false,
     timeout: 120_000
   }

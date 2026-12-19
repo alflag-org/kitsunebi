@@ -6,28 +6,18 @@
   export let unitId: string;
   const commandProtocol = 'kitsunebi.v1';
   const readOnlyProtocol = 'kitsunebi.v1.readonly';
-  const utf8 = new TextDecoder('utf-8', { fatal: true });
   let handshake: AbortController | undefined;
 
   let socket: WebSocket | undefined;
   let output: HTMLTextAreaElement;
-  let lines: string[] = [];
+  let chunks: string[] = [];
   let error = '';
   $: connected = Boolean(socket && socket.readyState === WebSocket.OPEN);
   $: writable = connected && socket?.protocol === commandProtocol;
 
-  function consoleLine(data: string | ArrayBuffer): string {
-    if (typeof data === 'string') return data;
-    try {
-      return utf8.decode(data);
-    } catch {
-      return '[Binary output]';
-    }
-  }
-
-  async function append(line: string) {
+  async function append(chunk: string) {
     const atEnd = !output || output.scrollHeight - output.scrollTop - output.clientHeight <= 4;
-    lines = [...lines.slice(-199), line];
+    chunks = [...chunks.slice(-199), chunk];
     if (atEnd) {
       await tick();
       if (output) output.scrollTop = output.scrollHeight;
@@ -39,7 +29,7 @@
     const controller = new AbortController();
     handshake = controller;
     error = '';
-    lines = [];
+    chunks = [];
     let relay: WebSocket;
     try {
       const result = await session(controller.signal);
@@ -47,7 +37,6 @@
       if (result.error) { error = operatorError(result.error); return; }
       if (!result.data?.csrf_token) { error = 'Console session unavailable.'; return; }
       relay = new WebSocket(wsUrl(`/execution-units/${encodeURIComponent(unitId)}/console`), [commandProtocol, readOnlyProtocol, `csrf.${result.data.csrf_token}`]);
-      // The controller relays GameAP output as UTF-8 bytes. Decode synchronously to preserve frame order.
       relay.binaryType = 'arraybuffer';
     } catch {
       if (!controller.signal.aborted) error = 'Could not open the console connection.';
@@ -65,14 +54,33 @@
       }
       socket = relay;
     };
+    // GameAP splits the process byte stream at arbitrary boundaries, even within a character.
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    let previousWasMessage = false;
+    function receive(data?: string | ArrayBuffer) {
+      let message = typeof data === 'string';
+      let text: string;
+      try {
+        text = typeof data === 'string' ? data : utf8.decode(data, { stream: data !== undefined });
+      } catch {
+        text = '[Binary output]';
+        message = true;
+      }
+      if (!text) return;
+      const last = chunks.at(-1);
+      const separate = (message || previousWasMessage) && last && !last.endsWith('\n');
+      previousWasMessage = message;
+      void append(separate ? '\n' + text : text);
+    }
     relay.onmessage = (event) => {
-      if (socket === relay) void append(consoleLine(event.data));
+      if (socket === relay) receive(event.data);
     };
     relay.onerror = () => {
       if (socket === relay) error = 'The console connection failed.';
     };
     relay.onclose = () => {
       if (socket !== relay) return;
+      receive();
       socket = undefined;
       if (!error) error = 'Console connection closed. Connect again to resume.';
     };
@@ -113,7 +121,7 @@
   </div>
   {#if error}<div class="alert alert-danger mb-0" role="alert">{error}</div>{/if}
   <textarea bind:this={output} class="form-control font-monospace bg-body-tertiary" rows="15" readonly
-    aria-label="Console output" placeholder="No output." value={lines.join('\n')}></textarea>
+    aria-label="Console output" placeholder="No output." value={chunks.join('')}></textarea>
   {#if writable}
     <form class="input-group" onsubmit={send}>
       <label class="visually-hidden" for="command">Command</label>

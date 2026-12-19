@@ -1600,25 +1600,30 @@ impl ExecutionBackend for GameApExecutionBackend {
     async fn start(&self, binding: &GameAPBinding) -> Result<(), ApplicationError> {
         self.require_capability(kitsunebi_gameap::Capability::Lifecycle)?;
         self.client
-            .lifecycle(Self::binding_id(binding), Lifecycle::Start)
+            .lifecycle(
+                Self::binding_id(binding),
+                &binding.node_id,
+                Lifecycle::Start,
+            )
             .await
-            .map(|_| ())
             .map_err(Self::map_error)
     }
     async fn stop(&self, binding: &GameAPBinding) -> Result<(), ApplicationError> {
         self.require_capability(kitsunebi_gameap::Capability::Lifecycle)?;
         self.client
-            .lifecycle(Self::binding_id(binding), Lifecycle::Stop)
+            .lifecycle(Self::binding_id(binding), &binding.node_id, Lifecycle::Stop)
             .await
-            .map(|_| ())
             .map_err(Self::map_error)
     }
     async fn restart(&self, binding: &GameAPBinding) -> Result<(), ApplicationError> {
         self.require_capability(kitsunebi_gameap::Capability::Lifecycle)?;
         self.client
-            .lifecycle(Self::binding_id(binding), Lifecycle::Restart)
+            .lifecycle(
+                Self::binding_id(binding),
+                &binding.node_id,
+                Lifecycle::Restart,
+            )
             .await
-            .map(|_| ())
             .map_err(Self::map_error)
     }
     async fn status(&self, binding: &GameAPBinding) -> Result<ExecutionStatus, ApplicationError> {
@@ -2020,9 +2025,10 @@ fn gameap_api_error(error: GameApError) -> ApiError {
             _ => ApiError::Backend,
         },
         GameApError::Unsupported(_) => ApiError::Unsupported,
-        GameApError::Transport(_) | GameApError::Decode(_) | GameApError::Cancelled => {
-            ApiError::Backend
-        }
+        GameApError::Transport(_)
+        | GameApError::Decode(_)
+        | GameApError::TaskFailed
+        | GameApError::Cancelled => ApiError::Backend,
     }
 }
 #[async_trait]

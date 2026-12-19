@@ -365,6 +365,15 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if path == "/api/servers":
             self._respond(200, json_bytes({"items": list(state.get("servers", {}).values())}))
             return
+        target = self._match(path, r"/api/servers/([0-9]+)$")
+        if target and target[0] in state["servers"]:
+            self._respond(200, json_bytes({"id": int(target[0]), "ds_id": 1}))
+            return
+        task = self._match(path, r"/api/gdaemon_tasks/([0-9]+)$")
+        if task:
+            record = state.get("tasks", {}).get(task[0])
+            self._respond(200 if record else 404, json_bytes(record or {"error": "task not found"}))
+            return
         server = self._match(path, r"/api/servers/([^/]+)/status$")
         if server:
             self._respond(200, json_bytes(state["servers"].get(server[0], {"processActive": False})))
@@ -445,8 +454,14 @@ class FixtureHandler(BaseHTTPRequestHandler):
             state.setdefault("servers", {}).setdefault(server, {"processActive": False})
             state["servers"][server]["processActive"] = command != "stop"
             state["events"][-1]["action"] = command
+            task_id = state["sequence"]
+            state.setdefault("tasks", {})[str(task_id)] = {
+                "id": task_id, "server_id": int(server), "dedicated_server_id": 1,
+                "task": {"start": "gsstart", "stop": "gsstop", "restart": "gsrest"}[command],
+                "status": "success",
+            }
             save_state(state)
-            self._respond(200, json_bytes({"task_id": 1}))
+            self._respond(200, json_bytes({"gdaemonTaskId": task_id}))
             return
         if path == "/api/auth/short-lived-token":
             self._respond(200, json_bytes({"token": "glst_fixture", "expires_in": 5}))

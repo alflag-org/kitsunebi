@@ -4,7 +4,10 @@ use axum::{
     http::{StatusCode, Uri},
     routing::any,
 };
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 struct Fixture {
     backend: GameApExecutionBackend,
@@ -20,8 +23,10 @@ impl Drop for Fixture {
 async fn fixture(failure: bool) -> Fixture {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
+    let active = Arc::new(AtomicBool::new(false));
     let router = Router::new().fallback(any(move |uri: Uri| {
         let captured = captured.clone();
+        let active = active.clone();
         async move {
             captured.lock().unwrap().push(uri.to_string());
             let (status, value) = if uri.path().contains("/plugins/") {
@@ -48,10 +53,20 @@ async fn fixture(failure: bool) -> Fixture {
                     json!({"error":"provider failed"}),
                 )
             } else {
-                (
-                    StatusCode::OK,
-                    json!({"status":"success", "processActive":true}),
-                )
+                let value = match uri.path() {
+                    "/api/servers/6" => json!({"id":6,"ds_id":1}),
+                    "/api/servers/6/start" => json!({"gdaemonTaskId":1}),
+                    "/api/servers/6/stop" => json!({"gdaemonTaskId":2}),
+                    "/api/servers/6/restart" => json!({"gdaemonTaskId":3}),
+                    "/api/servers/6/status" => json!({"processActive":active.load(Ordering::Relaxed)}),
+                    path => {
+                        let id: usize = path.strip_prefix("/api/gdaemon_tasks/").unwrap().parse().unwrap();
+                        let task = ["gsstart", "gsstop", "gsrest"][id-1];
+                        active.store(task != "gsstop", Ordering::Relaxed);
+                        json!({"id":id,"server_id":6,"dedicated_server_id":1,"task":task,"status":"success"})
+                    }
+                };
+                (StatusCode::OK, value)
             };
             (status, Json(value))
         }
@@ -100,9 +115,18 @@ async fn lifecycle_reaches_public_api_without_process_manager_plugin() {
     assert_eq!(
         *fixture.requests.lock().unwrap(),
         [
+            "/api/servers/6",
             "/api/servers/6/start",
+            "/api/gdaemon_tasks/1",
+            "/api/servers/6/status",
+            "/api/servers/6",
             "/api/servers/6/stop",
-            "/api/servers/6/restart"
+            "/api/gdaemon_tasks/2",
+            "/api/servers/6/status",
+            "/api/servers/6",
+            "/api/servers/6/restart",
+            "/api/gdaemon_tasks/3",
+            "/api/servers/6/status",
         ]
     );
     assert!(

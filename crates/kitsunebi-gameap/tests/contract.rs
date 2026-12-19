@@ -121,7 +121,9 @@ fn client(mock: MockHttp) -> Client<MockHttp> {
 async fn server_lifecycle_uses_official_operations() {
     let mock = MockHttp::new([
         response(r#"{"message":"created","result":{"taskId":7,"serverId":6}}"#),
-        response(r#"{"task_id":8}"#),
+        response(r#"{"id":6,"ds_id":1}"#),
+        response(r#"{"gdaemonTaskId":8}"#),
+        daemon_task("gsrest", "success"),
         response(r#"{"processActive":true}"#),
         response(Vec::<u8>::new()),
     ]);
@@ -146,20 +148,153 @@ async fn server_lifecycle_uses_official_operations() {
         .expect("create");
     assert_eq!(created.result.server_id, 6);
     client
-        .lifecycle("6", Lifecycle::Restart)
+        .lifecycle("6", "1", Lifecycle::Restart)
         .await
         .expect("restart");
-    assert!(client.status("6").await.expect("status").process_active);
+
     client.delete_execution("6").await.expect("delete");
     let requests = mock.requests();
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/api/servers");
-    assert_eq!(requests[1].path, "/api/servers/6/restart");
-    assert!(requests[1].body.is_empty());
-    assert_eq!(requests[2].path, "/api/servers/6/status");
+    assert_eq!(requests[1].path, "/api/servers/6");
+    assert_eq!(requests[2].path, "/api/servers/6/restart");
     assert!(requests[2].body.is_empty());
-    assert_eq!(requests[3].method, "DELETE");
-    assert_eq!(requests[3].path, "/api/servers/6");
+    assert_eq!(requests[3].path, "/api/gdaemon_tasks/8");
+    assert_eq!(requests[4].path, "/api/servers/6/status");
+    assert_eq!(requests[5].method, "DELETE");
+    assert_eq!(requests[5].path, "/api/servers/6");
+}
+
+fn daemon_task(task: &str, status: &str) -> Result<HttpResponse, TransportError> {
+    response(
+        json!({"id":8,"server_id":6,"dedicated_server_id":1,"task":task,"status":status})
+            .to_string(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifecycle_waits_for_task_then_status_and_never_reissues_a_command() {
+    for (action, task, expected) in [
+        (Lifecycle::Start, "gsstart", true),
+        (Lifecycle::Stop, "gsstop", false),
+        (Lifecycle::Restart, "gsrest", true),
+    ] {
+        let mock = MockHttp::new([
+            response(r#"{"id":6,"ds_id":1}"#),
+            response(r#"{"gdaemonTaskId":8}"#),
+            daemon_task(task, "waiting"),
+            daemon_task(task, "working"),
+            daemon_task(task, "success"),
+            response(json!({"processActive":!expected}).to_string()),
+            response(json!({"processActive":expected}).to_string()),
+        ]);
+        client(mock.clone())
+            .lifecycle("6", "1", action)
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 1);
+        assert_eq!(requests.len(), 7);
+        assert!(
+            requests[2..5]
+                .iter()
+                .all(|r| r.method == "GET" && r.path == "/api/gdaemon_tasks/8")
+        );
+        assert!(
+            requests[5..]
+                .iter()
+                .all(|r| r.path == "/api/servers/6/status")
+        );
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_rejects_unrelated_and_failed_tasks_even_when_restarting() {
+    for task in [
+        daemon_task("gsrest", "error"),
+        daemon_task("gsrest", "canceled"),
+        daemon_task("gsrest", "unknown"),
+        daemon_task("gsstart", "success"),
+        response(
+            r#"{"id":9,"server_id":6,"dedicated_server_id":1,"task":"gsrest","status":"success"}"#,
+        ),
+        response(
+            r#"{"id":8,"server_id":7,"dedicated_server_id":1,"task":"gsrest","status":"success"}"#,
+        ),
+        response(
+            r#"{"id":8,"server_id":6,"dedicated_server_id":2,"task":"gsrest","status":"success"}"#,
+        ),
+        http_response(403, "denied"),
+    ] {
+        let mock = MockHttp::new([
+            response(r#"{"id":6,"ds_id":1}"#),
+            response(r#"{"gdaemonTaskId":8}"#),
+            task,
+        ]);
+        assert!(
+            client(mock.clone())
+                .lifecycle("6", "1", Lifecycle::Restart)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.requests().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_checks_the_binding_before_dispatch_and_requires_a_task_id() {
+    let mock = MockHttp::new([response(r#"{"id":6,"ds_id":2}"#)]);
+    assert!(
+        client(mock.clone())
+            .lifecycle("6", "1", Lifecycle::Start)
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.requests().len(), 1);
+    for invalid in [r#"{}"#, r#"{"gdaemonTaskId":0}"#] {
+        let mock = MockHttp::new([response(r#"{"id":6,"ds_id":1}"#), response(invalid)]);
+        assert!(
+            client(mock.clone())
+                .lifecycle("6", "1", Lifecycle::Restart)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.requests().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifecycle_times_out_on_a_stuck_task_or_stale_status() {
+    for stuck in [true, false] {
+        let mut responses = vec![
+            response(r#"{"id":6,"ds_id":1}"#),
+            response(r#"{"gdaemonTaskId":8}"#),
+        ];
+        if !stuck {
+            responses.push(daemon_task("gsstart", "success"));
+        }
+        responses.extend((0..60).map(|_| {
+            if stuck {
+                daemon_task("gsstart", "working")
+            } else {
+                response(r#"{"processActive":false}"#)
+            }
+        }));
+        let mock = MockHttp::new(responses);
+        assert!(matches!(
+            client(mock.clone())
+                .lifecycle("6", "1", Lifecycle::Start)
+                .await,
+            Err(GameApError::Transport(TransportError::Timeout))
+        ));
+        assert_eq!(
+            mock.requests()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

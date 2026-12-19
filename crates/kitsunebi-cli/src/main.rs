@@ -35,6 +35,7 @@ const MAX_IDEMPOTENCY_KEY: usize = 128;
 const MAX_IF_MATCH: usize = 256;
 const MAX_PLAN_AGE: u64 = 24 * 60 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(75);
 const SSE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 #[derive(Debug)]
@@ -186,12 +187,20 @@ impl ApiClient {
         mutation_headers: Option<&HeaderMap>,
         stream: bool,
     ) -> Result<Response, CliError> {
+        // Apply and rollback can wait for a daemon task and a subsequent status update.
+        let waits_for_task = method == Method::POST
+            && matches!(
+                url.path().rsplit('/').next(),
+                Some("execute-lifecycle" | "apply" | "rollback")
+            );
         let mut request = self
             .http
             .request(method, url)
             .header("Accept", "application/json");
         if stream {
             request = request.timeout(SSE_TIMEOUT);
+        } else if waits_for_task {
+            request = request.timeout(CHANGE_TIMEOUT);
         }
         request = self.auth.apply(request);
         if let Some(body) = body {

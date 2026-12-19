@@ -7,6 +7,8 @@
 //! for contract tests, while [`ReqwestTransport`] and [`GameApWebSocketTransport`] are the
 //! production transports.
 
+mod lifecycle;
+
 use std::net::IpAddr;
 use std::{
     fmt,
@@ -162,6 +164,7 @@ pub enum GameApError {
     InvalidPath,
     TransferTooLarge,
     Unsupported(Capability),
+    TaskFailed,
     Decode(String),
     Cancelled,
 }
@@ -176,6 +179,7 @@ impl fmt::Display for GameApError {
                 write!(f, "GameAP capability is unavailable: {capability:?}")
             }
             Self::Decode(error) => write!(f, "GameAP response decode failed: {error}"),
+            Self::TaskFailed => f.write_str("GameAP daemon task failed"),
             Self::Cancelled => f.write_str("GameAP operation cancelled"),
         }
     }
@@ -424,11 +428,6 @@ pub struct CreateExecutionResult {
     pub task_id: u64,
     #[serde(rename = "serverId")]
     pub server_id: u64,
-}
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct TaskResponse {
-    #[serde(alias = "taskId")]
-    pub task_id: Option<u64>,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ServerStatusResponse {
@@ -1070,30 +1069,6 @@ impl<T: HttpTransport> Client<T> {
         self.empty_request("DELETE", format!("/api/servers/{}", id_segment(server)?))
             .await
             .map(|_| ())
-    }
-    pub async fn lifecycle(
-        &self,
-        server: &str,
-        action: Lifecycle,
-    ) -> Result<TaskResponse, GameApError> {
-        if !self.capabilities.allows_mutation(Capability::Lifecycle) {
-            return Err(GameApError::Unsupported(Capability::Lifecycle));
-        }
-        let action = match action {
-            Lifecycle::Start => "start",
-            Lifecycle::Stop => "stop",
-            Lifecycle::Restart => "restart",
-        };
-        let bytes = self
-            .request(
-                "POST",
-                format!("/api/servers/{}/{action}", id_segment(server)?),
-                Vec::new(),
-                None,
-                &self.pat,
-            )
-            .await?;
-        serde_json::from_slice(&bytes).map_err(|error| GameApError::Decode(error.to_string()))
     }
     pub async fn status(&self, server: &str) -> Result<ServerStatusResponse, GameApError> {
         self.empty_json_request(

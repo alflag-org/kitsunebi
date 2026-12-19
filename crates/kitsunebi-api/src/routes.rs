@@ -44,6 +44,8 @@ use std::{
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
+const CONSOLE_PROTOCOL: &str = "kitsunebi.v1";
+const READ_ONLY_CONSOLE_PROTOCOL: &str = "kitsunebi.v1.readonly";
 const CONSOLE_FRAME_LIMIT: usize = 64 * 1024;
 const CONSOLE_IDLE: Duration = Duration::from_secs(15 * 60);
 const CONSOLE_LIFETIME: Duration = Duration::from_secs(2 * 60 * 60);
@@ -806,23 +808,31 @@ async fn console(
             return Err(ApiError::Forbidden);
         }
     }
-    if can_command {
-        if actor.kind == crate::ports::ActorKind::Browser {
-            verify_console_protocol(&headers, &state.security, &actor)?;
-        } else {
-            // Service actors use the explicit originless path.
-            check_state_change(&state.security, &headers, &actor).await?;
+    let protocol = if can_command && actor.kind == crate::ports::ActorKind::Service {
+        // Service actors use the existing originless path.
+        check_state_change(&state.security, &headers, &actor).await?;
+        CONSOLE_PROTOCOL
+    } else {
+        let (offers_read_only, csrf) = console_protocol_offers(&headers)?;
+        if can_command {
+            let token = csrf.ok_or(ApiError::Forbidden)?;
+            if !state.security.csrf.verify(&actor, token) {
+                return Err(ApiError::Forbidden);
+            }
         }
-    } else if !has_console_base_protocol(&headers)? {
-        return Err(ApiError::Forbidden);
-    }
+        if !can_command && offers_read_only {
+            READ_ONLY_CONSOLE_PROTOCOL
+        } else {
+            CONSOLE_PROTOCOL
+        }
+    };
     let session = state.management.open_console(&actor, &id).await?;
     let limiter = state.limiter.clone();
     let actor_for_relay = actor.clone();
     let rate_limit = state.security.dangerous_rate_limit;
     let rate_window = state.security.dangerous_rate_window;
     Ok(upgrade
-        .protocols(["kitsunebi.v1"])
+        .protocols([protocol])
         .max_write_buffer_size(CONSOLE_FRAME_LIMIT * 2)
         .max_message_size(CONSOLE_FRAME_LIMIT)
         .max_frame_size(CONSOLE_FRAME_LIMIT)
@@ -839,64 +849,29 @@ async fn console(
         }))
 }
 
-fn has_console_base_protocol(headers: &HeaderMap) -> Result<bool, ApiError> {
-    let mut has_base = false;
-    let mut has_csrf = false;
-    for value in headers.get_all("sec-websocket-protocol") {
-        let value = value.to_str().map_err(|_| ApiError::Forbidden)?;
-        for protocol in value.split(',') {
-            let protocol = protocol.trim();
-            if protocol == "kitsunebi.v1" {
-                if has_base {
-                    return Err(ApiError::Forbidden);
-                }
-                has_base = true;
-            } else if protocol.strip_prefix("csrf.").is_some() {
-                if has_csrf {
-                    return Err(ApiError::Forbidden);
-                }
-                has_csrf = true;
-            } else {
-                return Err(ApiError::Forbidden);
-            }
-        }
-    }
-    Ok(has_base)
-}
-
-fn verify_console_protocol(
-    headers: &HeaderMap,
-    security: &SecurityConfig,
-    actor: &VerifiedActor,
-) -> Result<(), ApiError> {
-    let mut has_base = false;
+fn console_protocol_offers(headers: &HeaderMap) -> Result<(bool, Option<&str>), ApiError> {
+    let mut base = false;
+    let mut read_only = false;
     let mut csrf = None;
     for value in headers.get_all("sec-websocket-protocol") {
         let value = value.to_str().map_err(|_| ApiError::Forbidden)?;
         for protocol in value.split(',').map(str::trim) {
-            if protocol.is_empty() {
-                return Err(ApiError::Forbidden);
-            }
-            if protocol == "kitsunebi.v1" {
-                if has_base {
-                    return Err(ApiError::Forbidden);
+            match protocol {
+                CONSOLE_PROTOCOL if !base => base = true,
+                READ_ONLY_CONSOLE_PROTOCOL if !read_only => read_only = true,
+                _ if csrf.is_none() => {
+                    csrf = Some(protocol.strip_prefix("csrf.").ok_or(ApiError::Forbidden)?);
                 }
-                has_base = true;
-            } else if let Some(token) = protocol.strip_prefix("csrf.") {
-                if csrf.replace(token).is_some() {
-                    return Err(ApiError::Forbidden);
-                }
-            } else {
-                return Err(ApiError::Forbidden);
+                _ => return Err(ApiError::Forbidden),
             }
         }
     }
-    let token = csrf.ok_or(ApiError::Forbidden)?;
-    if !has_base || !security.csrf.verify(actor, token) {
+    if !base {
         return Err(ApiError::Forbidden);
     }
-    Ok(())
+    Ok((read_only, csrf))
 }
+
 async fn console_relay(
     mut socket: WebSocket,
     mut session: Box<dyn ConsoleSession>,

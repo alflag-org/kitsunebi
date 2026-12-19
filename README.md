@@ -67,12 +67,14 @@ HTTP requires
 
 ## Core workflows
 
-For routine start, stop, or restart, select a named execution unit, review the
-operation and its effect, then confirm. The controller prepares a five-minute
-plan and performs approval, apply, verification, and acceptance using the
-existing ChangeSession. Planning, approval, apply, verify, accept, and the
-selected lifecycle permission are all required. Conflicts and failures stop
-execution; recorded operations can be inspected in operation history.
+Open **Servers** and select a server. Choose **Console** to connect to its
+GameAP console or **Files** to browse its directories. For a start, stop, or
+restart, select the action on **Power**, review its effect, then confirm.
+The controller prepares a five-minute plan and performs approval, apply,
+verification, and acceptance using the existing ChangeSession.
+Planning, approval, apply, verify, accept, and the selected lifecycle permission
+are all required. Conflicts and failures stop execution. Use
+`kitsunebi operation list` to inspect recorded outcomes.
 
 ```sh
 kitsunebi server list
@@ -80,8 +82,9 @@ kitsunebi server restart 'Service name / cluster-key'
 # For explicitly authorized automation, add --yes.
 ```
 
-Advanced changes and recovery retain their explicit approval steps. Read
-resources through the API or CLI, then mutate through a ChangeSession with
+Use the management API or CLI for change sessions, the audit log, and resource
+inventory. Advanced changes and recovery retain their explicit approval steps.
+Read resources through the API or CLI, then mutate through a ChangeSession with
 a typed request hash, a persisted plan hash, future expiry, `Idempotency-Key`,
 and `If-Match`. File and artifact bytes are first posted to the session's
 `staged-content` endpoint and plans carry only their digest and size. The

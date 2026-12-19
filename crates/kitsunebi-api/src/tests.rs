@@ -14,7 +14,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, Request},
+    http::{HeaderMap, HeaderValue, Request, StatusCode},
     response::IntoResponse,
 };
 use jsonwebtoken::jwk::{Jwk, JwkSet};
@@ -704,6 +704,78 @@ async fn console_port_keeps_backend_frames_separate_from_client_input() {
     assert_eq!(console.sent_frames().len(), 1);
     assert!(console.receive().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn console_upgrade_negotiates_read_only_from_the_servers_grant() {
+    let token = signed(claims(json!("test-aud")), Algorithm::RS256);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let modern = "kitsunebi.v1, kitsunebi.v1.readonly, csrf.csrf";
+    let legacy = "kitsunebi.v1, csrf.csrf";
+    for can_send in [false, true] {
+        let mut identity = mapper();
+        if !can_send {
+            Arc::get_mut(&mut identity)
+                .unwrap()
+                .permissions
+                .remove(&crate::Permission::ConsoleSend);
+        }
+        let auth = Authenticator::new(
+            config(),
+            Arc::new(StaticJwks::new(JwkSet { keys: vec![jwk()] })),
+            identity,
+        )
+        .unwrap();
+        let api = Arc::new(InMemoryManagementApi::default());
+        api.insert("execution-units", "6", json!({})).await;
+        let app = router(api, Arc::new(auth), security()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/v1/execution-units/6/console",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let authorized = if can_send {
+            "kitsunebi.v1"
+        } else {
+            "kitsunebi.v1.readonly"
+        };
+        let no_csrf = "kitsunebi.v1, kitsunebi.v1.readonly";
+        let duplicate = "kitsunebi.v1, kitsunebi.v1.readonly, kitsunebi.v1.readonly";
+        let legacy_read_only = (!can_send).then_some("kitsunebi.v1");
+        for (offer, expected) in [
+            (modern, Some(authorized)),
+            (legacy, Some("kitsunebi.v1")),
+            (no_csrf, (!can_send).then_some(authorized)),
+            ("kitsunebi.v1, csrf.wrong", legacy_read_only),
+            ("kitsunebi.v1.readonly, csrf.csrf", None),
+            (duplicate, None),
+            ("kitsunebi.v1, csrf.csrf, csrf.csrf", None),
+            ("kitsunebi.v1, unknown", None),
+        ] {
+            let response = client
+                .get(url.as_str())
+                .header("cf-access-jwt-assertion", token.as_str())
+                .header("origin", "https://panel.example")
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-protocol", offer)
+                .send()
+                .await
+                .unwrap();
+            if let Some(protocol) = expected {
+                assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+                assert_eq!(response.headers()["sec-websocket-protocol"], protocol);
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        server.abort();
+    }
+}
+
 fn unix_now_for_test() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

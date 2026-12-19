@@ -657,6 +657,26 @@ impl AccessChecker {
             .await
             .map_err(|_| ApiError::Backend)
     }
+    async fn execution_scope(
+        &self,
+        binding_uuid: Uuid,
+    ) -> Result<(ServiceId, ClusterId), ApiError> {
+        let cluster = self
+            .storage
+            .resolve_gameap_binding_cluster(binding_uuid)
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .ok_or(ApiError::NotFound)?;
+        let cluster_record = self
+            .storage
+            .get_cluster(cluster)
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .ok_or(ApiError::NotFound)?;
+        let service = cluster_record.service_id;
+        Ok((service, cluster))
+    }
+
     async fn resource_services(
         &self,
         resource: &str,
@@ -672,9 +692,19 @@ impl AccessChecker {
                 .map_err(|_| ApiError::Backend);
         };
         let uuid = if resource == "execution-units" {
-            self.execution_binding_id(id)
+            let binding = self
+                .execution_binding_id(id)
                 .await?
-                .ok_or(ApiError::NotFound)?
+                .ok_or(ApiError::NotFound)?;
+            if matches!(
+                permission,
+                ApiPermission::ConsoleRead | ApiPermission::ConsoleSend
+            ) {
+                // The relay operates on one resolved service even when a proxy has several routes.
+                let (service, _) = self.execution_scope(binding).await?;
+                return Ok(vec![service]);
+            }
+            binding
         } else {
             Uuid::parse_str(id).map_err(|_| ApiError::NotFound)?
         };
@@ -7788,6 +7818,7 @@ impl AppArtifactStore for ArtifactBridge {
 /// caller holding the port cannot bypass the route-level check.
 #[derive(Clone)]
 struct ResolvedExecution {
+    binding_id: Uuid,
     binding: GameAPBinding,
     service: ServiceId,
     cluster: ClusterId,
@@ -7824,19 +7855,7 @@ impl GameApFiles {
             .execution_binding_id(unit)
             .await?
             .ok_or(ApiError::NotFound)?;
-        let cluster = self
-            .storage
-            .resolve_gameap_binding_cluster(binding_uuid)
-            .await
-            .map_err(|_| ApiError::NotFound)?
-            .ok_or(ApiError::NotFound)?;
-        let cluster_record = self
-            .storage
-            .get_cluster(cluster)
-            .await
-            .map_err(|_| ApiError::NotFound)?
-            .ok_or(ApiError::NotFound)?;
-        let service = cluster_record.service_id;
+        let (service, cluster) = self.checker.execution_scope(binding_uuid).await?;
         if !self
             .checker
             .allows(actor_id(actor)?, service, permission)
@@ -7848,12 +7867,13 @@ impl GameApFiles {
             .storage
             .get_gameap_binding_for_scope(binding_uuid, service, cluster)
             .await
-            .map_err(|_| ApiError::NotFound)?
+            .map_err(|_| ApiError::Backend)?
             .ok_or(ApiError::NotFound)?;
         if binding.execution_unit_id != unit || binding.fingerprint().is_empty() {
             return Err(ApiError::Conflict);
         }
         Ok(ResolvedExecution {
+            binding_id: binding_uuid,
             binding,
             service,
             cluster,
@@ -8898,59 +8918,30 @@ impl ManagementApi for MysqlManagement {
                     .await
                     .map_err(|_| ApiError::Backend)?
                 {
-                    if self
-                        .checker
-                        .authorize(
+                    let resolved = match self
+                        .files
+                        .resolve_execution(
                             actor,
-                            resource,
-                            Some(&binding.execution_unit_id),
+                            &binding.execution_unit_id,
                             ApiPermission::ServiceRead,
                         )
                         .await
-                        .is_ok()
                     {
-                        let binding_id = sqlx::query(
-                            "SELECT id FROM gameap_bindings WHERE execution_unit_ref = ?",
-                        )
-                        .bind(&binding.execution_unit_id)
-                        .fetch_optional(self.storage.pool())
-                        .await
-                        .map_err(|_| ApiError::Backend)?
-                        .and_then(|row| sqlx::Row::try_get::<String, _>(&row, "id").ok());
-                        let mut fields =
-                            serde_json::to_value(&binding).map_err(|_| ApiError::Backend)?;
-                        if let Some(object) = fields.as_object_mut()
-                            && let Some(binding_id) = binding_id
-                        {
-                            object.insert("binding_id".into(), Value::String(binding_id));
-                        }
-                        let resolved = self
-                            .files
-                            .resolve_execution(
-                                actor,
-                                &binding.execution_unit_id,
-                                ApiPermission::ServiceRead,
-                            )
-                            .await?;
-                        if let Some(object) = fields.as_object_mut() {
-                            object.insert(
-                                "name".into(),
-                                Value::String(self.execution_label(&resolved).await?),
-                            );
-                            object.insert(
-                                "service_id".into(),
-                                Value::String(resolved.service.as_uuid().to_string()),
-                            );
-                            object.insert(
-                                "cluster_id".into(),
-                                Value::String(resolved.cluster.as_uuid().to_string()),
-                            );
-                        }
-                        result.push(ResourceDto {
-                            id: binding.execution_unit_id.clone(),
-                            fields,
-                        });
-                    }
+                        Ok(resolved) => resolved,
+                        // An unassigned or inaccessible unit must not hide other servers.
+                        Err(ApiError::NotFound) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let mut fields =
+                        serde_json::to_value(&resolved.binding).map_err(|_| ApiError::Backend)?;
+                    fields["binding_id"] = json!(resolved.binding_id);
+                    fields["name"] = json!(self.execution_label(&resolved).await?);
+                    fields["service_id"] = json!(resolved.service.as_uuid());
+                    fields["cluster_id"] = json!(resolved.cluster.as_uuid());
+                    result.push(ResourceDto {
+                        id: resolved.binding.execution_unit_id,
+                        fields,
+                    });
                 }
                 Ok(result)
             }
@@ -9995,44 +9986,12 @@ impl ManagementApi for MysqlManagement {
         actor: &VerifiedActor,
         unit_id: &str,
     ) -> Result<Box<dyn ConsoleSession>, ApiError> {
-        self.checker
-            .authorize(
-                actor,
-                "execution-units",
-                Some(unit_id),
-                ApiPermission::ConsoleRead,
-            )
+        let ResolvedExecution {
+            binding, service, ..
+        } = self
+            .files
+            .resolve_execution(actor, unit_id, ApiPermission::ConsoleRead)
             .await?;
-        let binding_uuid = self
-            .checker
-            .execution_binding_id(unit_id)
-            .await?
-            .ok_or(ApiError::NotFound)?;
-        let target_cluster = self
-            .storage
-            .resolve_gameap_binding_cluster(binding_uuid)
-            .await
-            .map_err(|_| ApiError::Backend)?
-            .ok_or(ApiError::NotFound)?;
-        let service = self
-            .app
-            .repository
-            .cluster(target_cluster)
-            .await
-            .map_err(application_error)?
-            .service_id;
-        let authorized_services = self
-            .checker
-            .authorized_service_ids(
-                actor,
-                "execution-units",
-                Some(unit_id),
-                ApiPermission::ConsoleRead,
-            )
-            .await?;
-        if !authorized_services.contains(&service) {
-            return Err(ApiError::NotFound);
-        }
         // Read and command are independent capabilities. Keep a read-only
         // stream available while enabling command input only for an explicitly
         // scoped ConsoleSend grant.
@@ -10046,12 +10005,6 @@ impl ManagementApi for MysqlManagement {
             )
             .await?;
         let can_command = console_can_command(&command_services, service);
-        let binding = self
-            .storage
-            .get_gameap_binding_for_scope(binding_uuid, service, target_cluster)
-            .await
-            .map_err(|_| ApiError::Backend)?
-            .ok_or(ApiError::NotFound)?;
         let actor_id = actor_id(actor)?;
         let console = self
             .execution_service

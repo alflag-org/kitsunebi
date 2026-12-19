@@ -67,3 +67,11 @@ INSERT IGNORE INTO access_policy_bindings (id, policy_id, service_id) VALUES
 INSERT IGNORE INTO sftp_endpoints (id, service_id, execution_binding_id, host, port, root, provisioning_owned) VALUES
 ('00000000-0000-4000-8000-0000000000a4', '00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a3', 'a.example.invalid', 22, '/srv/game', TRUE),
 ('00000000-0000-4000-8000-0000000000b4', '00000000-0000-4000-8000-0000000000b1', '00000000-0000-4000-8000-0000000000b3', 'b.example.invalid', 22, '/srv/game', TRUE);
+
+-- A visible service can have a GameAP binding before its first cluster is active.
+INSERT IGNORE INTO access_policies (id, `key`, policy)
+VALUES ('00000000-0000-4000-8000-000000000019', 'fixture-pending-policy', '[{"actor":"00000000-0000-4000-8000-0000000000aa","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000c1","permissions":["service.read"]}]');
+INSERT IGNORE INTO services (id, network_id, `key`, display_name, ownership, audience, operator_model, trust_profile, lifecycle, availability, access_policy_id, backup_policy, metadata)
+VALUES ('00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-000000000001', 'fixture-pending', 'Pending service', 'first_party', 'public', 'central', 'trusted', 'planned', 'disabled', '00000000-0000-4000-8000-000000000019', '{}', '{}');
+INSERT IGNORE INTO gameap_bindings (id, service_id, execution_unit_ref, node_id, metadata)
+VALUES ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-0000000000c1', '8', '1', '{}');

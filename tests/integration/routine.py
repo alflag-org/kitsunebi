@@ -44,9 +44,11 @@ call(MOCK, "/__mock/fault", {"plugin_absent": True})
 health = call(CONTROLLER, "/api/v1/health/providers")
 assert health["backup"]["status"] == "not_configured"
 assert health["monitoring"]["status"] == "not_configured"
-assert call(CONTROLLER, "/api/v1/services")
+services = call(CONTROLLER, "/api/v1/services")
+assert any(service["id"] == "00000000-0000-4000-8000-0000000000c1" for service in services)
 units = call(CONTROLLER, "/api/v1/execution-units")
-assert any(unit.get("name") and unit["id"] == "6" for unit in units)
+assert [unit["id"] for unit in units] == ["6"], units
+assert units[0]["name"] and units[0]["binding_id"] == "00000000-0000-4000-8000-0000000000a3"
 
 before = len(events())
 listing = call(CONTROLLER, "/api/v1/execution-units/6/files?path=.")

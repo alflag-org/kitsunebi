@@ -780,9 +780,19 @@ class FixtureHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", accept)
         self.end_headers()
-        payload = json_bytes({"type": "console.output", "payload": {"text": "fixture"}, "ts": int(time.time())})
-        frame = bytes([0x81, len(payload)]) + payload
-        self.connection.sendall(frame)
+        attach = re.fullmatch(r"/api/ws/servers/([0-9]+)/attach", urlsplit(self.path).path)
+        if attach:
+            session = {"session_id": "fixture"}
+            self._send_frame("attach.started", {**session, "server_id": int(attach[1])})
+            self._send_frame("attach.output", {**session, "data": base64.b64encode(b"fixture\n").decode()})
+            self._send_frame("attach.closed", session)
+        else:
+            self._send_frame("console.output", {"text": "fixture"})
+
+    def _send_frame(self, kind: str, data: dict) -> None:
+        payload = json_bytes({"type": kind, "payload": data, "ts": int(time.time())})
+        length = bytes([len(payload)]) if len(payload) < 126 else b"\x7e" + len(payload).to_bytes(2, "big")
+        self.connection.sendall(b"\x81" + length + payload)
 
 
 HTTPServer(("0.0.0.0", PORT), FixtureHandler).serve_forever()

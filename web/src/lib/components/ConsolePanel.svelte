@@ -6,6 +6,7 @@
   export let unitId: string;
   const commandProtocol = 'kitsunebi.v1';
   const readOnlyProtocol = 'kitsunebi.v1.readonly';
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
   let handshake: AbortController | undefined;
 
   let socket: WebSocket | undefined;
@@ -14,6 +15,15 @@
   let error = '';
   $: connected = Boolean(socket && socket.readyState === WebSocket.OPEN);
   $: writable = connected && socket?.protocol === commandProtocol;
+
+  function consoleLine(data: string | ArrayBuffer): string {
+    if (typeof data === 'string') return data;
+    try {
+      return utf8.decode(data);
+    } catch {
+      return '[Binary output]';
+    }
+  }
 
   async function append(line: string) {
     const atEnd = !output || output.scrollHeight - output.scrollTop - output.clientHeight <= 4;
@@ -37,6 +47,8 @@
       if (result.error) { error = operatorError(result.error); return; }
       if (!result.data?.csrf_token) { error = 'Console session unavailable.'; return; }
       relay = new WebSocket(wsUrl(`/execution-units/${encodeURIComponent(unitId)}/console`), [commandProtocol, readOnlyProtocol, `csrf.${result.data.csrf_token}`]);
+      // The controller relays GameAP output as UTF-8 bytes. Decode synchronously to preserve frame order.
+      relay.binaryType = 'arraybuffer';
     } catch {
       if (!controller.signal.aborted) error = 'Could not open the console connection.';
       return;
@@ -54,7 +66,7 @@
       socket = relay;
     };
     relay.onmessage = (event) => {
-      if (socket === relay) void append(typeof event.data === 'string' ? event.data : '[Binary output]');
+      if (socket === relay) void append(consoleLine(event.data));
     };
     relay.onerror = () => {
       if (socket === relay) error = 'The console connection failed.';

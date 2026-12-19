@@ -39,6 +39,18 @@ test('read-only console receives server output and reports a dropped connection'
   expect(commands).toEqual([]);
 });
 
+test('displays UTF-8 console frames in order and recovers after invalid binary output', async ({ page }) => {
+  const socket = await openConsole(page, 'kitsunebi.v1.readonly');
+  await expect(page.getByRole('region', { name: 'Server console' }).getByRole('status')).toHaveText('Read-only');
+  const payload = JSON.stringify({ line: 'サーバー起動' });
+  socket.send('Starting');
+  socket.send(Buffer.from(payload));
+  socket.send(Buffer.from([0xff, 0xfe]));
+  socket.send(Buffer.from('Ready'));
+  await expect(page.getByRole('textbox', { name: 'Console output' }))
+    .toHaveValue(['Starting', payload, '[Binary output]', 'Ready'].join('\n'));
+});
+
 test('rejects an unsupported negotiated protocol without enabling commands', async ({ page }) => {
   await openConsole(page, '');
   await expect(page.getByRole('alert')).toHaveText('The server could not open a console session.');

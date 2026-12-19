@@ -5,7 +5,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/dev/Dockerfile
-    ports: ["18080:8080"]
+    ports: ["127.0.0.1:18080:8080"]
     environment:
       KITSUNEBI_MODE: local
       KITSUNEBI_LOCAL_AUTH: "true"
@@ -67,7 +67,7 @@ services:
 
   mock-gameap:
     image: python:3.13-slim
-    ports: ["18081:8080"]
+    ports: ["127.0.0.1:18081:8080"]
     environment:
       MOCK_KIND: gameap
       MOCK_STATE_ROOT: /var/lib/mock
@@ -84,7 +84,7 @@ services:
 
   mock-tcpshield:
     image: python:3.13-slim
-    ports: ["18082:8080"]
+    ports: ["127.0.0.1:18082:8080"]
     environment:
       MOCK_KIND: tcpshield
       MOCK_STATE_ROOT: /var/lib/mock
@@ -101,7 +101,7 @@ services:
 
   mock-artifact:
     image: python:3.13-slim
-    ports: ["18083:8080"]
+    ports: ["127.0.0.1:18083:8080"]
     environment:
       MOCK_KIND: artifact
       MOCK_STATE_ROOT: /var/lib/mock
@@ -118,7 +118,7 @@ services:
 
   mock-backup:
     image: python:3.13-slim
-    ports: ["18084:8080"]
+    ports: ["127.0.0.1:18084:8080"]
     environment:
       MOCK_KIND: backup
       MOCK_STATE_ROOT: /var/lib/mock
@@ -135,7 +135,7 @@ services:
 
   mock-monitoring:
     image: python:3.13-slim
-    ports: ["18087:8080"]
+    ports: ["127.0.0.1:18087:8080"]
     environment:
       MOCK_KIND: monitoring
       MOCK_STATE_ROOT: /var/lib/mock
@@ -152,7 +152,7 @@ services:
 
   mock-dns:
     image: python:3.13-slim
-    ports: ["18085:8080"]
+    ports: ["127.0.0.1:18085:8080"]
     environment:
       MOCK_KIND: dns
       MOCK_STATE_ROOT: /var/lib/mock
@@ -169,12 +169,12 @@ services:
 
   # Optional GameAP 4.4.2 panel profile. The controller remains connected to
   # the deterministic fixture above. GameAP's daemon is installed on the
-  # disposable dedicated server with the one-use enrollment command generated
-  # by the panel; it connects outbound to this gRPC port.
+  # disposable dedicated server. Remote enrollment needs an explicit
+  # GAMEAP_GRPC_BIND_ADDR and the corresponding advertised gRPC host.
   gameap-real:
     profiles: ["real-gameap"]
     image: gameap/gameap:4.4.2
-    ports: ["18086:8025", "18088:31718"]
+    ports: ["127.0.0.1:18086:8025", "${GAMEAP_GRPC_BIND_ADDR:-127.0.0.1}:18088:31718"]
     environment:
       HTTP_HOST: 0.0.0.0
       HTTP_PORT: "8025"

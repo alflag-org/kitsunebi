@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 use futures_util::{SinkExt, Stream, StreamExt, stream};
 use reqwest::{Method, header, redirect::Policy};
@@ -162,6 +163,7 @@ pub enum GameApError {
         request_id: Option<String>,
     },
     InvalidPath,
+    InvalidConsoleInput,
     TransferTooLarge,
     Unsupported(Capability),
     TaskFailed,
@@ -174,6 +176,7 @@ impl fmt::Display for GameApError {
             Self::Http { status, kind, .. } => write!(f, "GameAP HTTP {status} ({kind:?})"),
             Self::Transport(error) => write!(f, "GameAP transport error: {error:?}"),
             Self::InvalidPath => f.write_str("invalid relative GameAP file path"),
+            Self::InvalidConsoleInput => f.write_str("expected one nonempty console command"),
             Self::TransferTooLarge => f.write_str("GameAP transfer exceeds configured limit"),
             Self::Unsupported(capability) => {
                 write!(f, "GameAP capability is unavailable: {capability:?}")
@@ -583,9 +586,9 @@ pub struct ConsoleMessage {
     pub ts: Option<i64>,
 }
 pub trait ConsoleSocket: Send {
-    fn send_command(
+    fn send_message(
         &mut self,
-        command: String,
+        message: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), GameApError>> + Send + '_>>;
     fn next(
         &mut self,
@@ -596,6 +599,59 @@ pub trait WebSocketTransport: Send + Sync {
 }
 pub type WebSocketFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Box<dyn ConsoleSocket>, TransportError>> + Send + 'a>>;
+
+/// GameAP binds a single process attachment to each WebSocket. The panel
+/// detaches it on disconnect without stopping the underlying process.
+pub struct AttachedConsole {
+    socket: Box<dyn ConsoleSocket>,
+    session_id: String,
+}
+
+impl AttachedConsole {
+    pub async fn send_command(&mut self, command: &str) -> Result<(), GameApError> {
+        if command.trim().is_empty() || command.chars().any(char::is_control) {
+            return Err(GameApError::InvalidConsoleInput);
+        }
+        let data = BASE64_STANDARD.encode(format!("{command}\n"));
+        let message = serde_json::json!({
+            "type": "attach.input",
+            "payload": { "data": data }
+        })
+        .to_string();
+        // GameAP 4.4.2 limits the whole inbound WebSocket message, including the envelope.
+        if message.len() > 8192 {
+            return Err(GameApError::TransferTooLarge);
+        }
+        self.socket.send_message(message).await
+    }
+
+    pub async fn receive(&mut self) -> Result<Option<Vec<u8>>, GameApError> {
+        let Some(message) = self.socket.next().await? else {
+            return Ok(None);
+        };
+        if message.kind == "error" {
+            return Err(GameApError::Transport(TransportError::Unavailable));
+        }
+        if message.payload["session_id"].as_str() != Some(&self.session_id) {
+            return Err(GameApError::Decode(
+                "unexpected GameAP attach session".into(),
+            ));
+        }
+        match message.kind.as_str() {
+            "attach.closed" => Ok(None),
+            "attach.output" => {
+                let data = message.payload["data"]
+                    .as_str()
+                    .ok_or_else(|| GameApError::Decode("missing GameAP attach output".into()))?;
+                BASE64_STANDARD
+                    .decode(data)
+                    .map(Some)
+                    .map_err(|_| GameApError::Decode("invalid GameAP attach output".into()))
+            }
+            _ => Err(GameApError::Decode("unexpected GameAP attach event".into())),
+        }
+    }
+}
 
 /// A reqwest/rustls HTTP implementation. Redirects are rejected so a PAT cannot follow to an
 /// unexpected origin; all response bodies are bounded before being returned.
@@ -897,15 +953,13 @@ struct TungsteniteConsoleSocket {
     stream: TungsteniteStream,
 }
 impl ConsoleSocket for TungsteniteConsoleSocket {
-    fn send_command(
+    fn send_message(
         &mut self,
-        command: String,
+        message: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), GameApError>> + Send + '_>> {
         Box::pin(async move {
-            let payload =
-                serde_json::json!({ "type": "console.command", "payload": { "command": command } });
             self.stream
-                .send(Message::Text(payload.to_string().into()))
+                .send(Message::Text(message.into()))
                 .await
                 .map_err(|error| GameApError::Transport(TransportError::Other(error.to_string())))
         })
@@ -1485,10 +1539,30 @@ impl<T: HttpTransport> Client<T> {
         &self,
         ws: &W,
         server: &str,
-    ) -> Result<Box<dyn ConsoleSocket>, GameApError> {
-        id_segment(server)?;
+    ) -> Result<AttachedConsole, GameApError> {
+        let server_id = server
+            .parse::<u64>()
+            .map_err(|_| GameApError::InvalidPath)?;
         let token = self.short_lived_token().await?;
-        self.connect_ws(ws, server, "console", token).await
+        let mut socket = self.connect_ws(ws, server, "attach", token).await?;
+        // The upgrade alone does not mean the daemon has attached to the process.
+        let started = tokio::time::timeout(self.config.timeout, socket.next())
+            .await
+            .map_err(|_| GameApError::Transport(TransportError::Timeout))??
+            .ok_or(GameApError::Transport(TransportError::Unavailable))?;
+        if started.kind != "attach.started"
+            || started.payload["server_id"].as_u64() != Some(server_id)
+        {
+            return Err(GameApError::Transport(TransportError::Unavailable));
+        }
+        let session_id = started.payload["session_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| GameApError::Decode("missing GameAP attach session".into()))?;
+        Ok(AttachedConsole {
+            socket,
+            session_id: session_id.to_owned(),
+        })
     }
     pub async fn connect_metrics<W: WebSocketTransport>(
         &self,

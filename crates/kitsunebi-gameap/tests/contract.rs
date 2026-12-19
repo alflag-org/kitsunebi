@@ -721,19 +721,21 @@ async fn errors_are_mapped_without_secret_body() {
 #[derive(Clone, Default)]
 struct MockWs {
     calls: Arc<Mutex<Vec<(String, String)>>>,
+    sent: Arc<Mutex<Vec<String>>>,
+    messages: VecDeque<ConsoleMessage>,
 }
 struct MockSocket {
     sent: Arc<Mutex<Vec<String>>>,
-    next: Option<ConsoleMessage>,
+    messages: VecDeque<ConsoleMessage>,
 }
 impl ConsoleSocket for MockSocket {
-    fn send_command(
+    fn send_message(
         &mut self,
-        command: String,
+        message: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), GameApError>> + Send + '_>> {
         let sent = self.sent.clone();
         Box::pin(async move {
-            sent.lock().expect("sent lock").push(command);
+            sent.lock().expect("sent lock").push(message);
             Ok(())
         })
     }
@@ -741,7 +743,7 @@ impl ConsoleSocket for MockSocket {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ConsoleMessage>, GameApError>> + Send + '_>>
     {
-        let next = self.next.take();
+        let next = self.messages.pop_front();
         Box::pin(async move { Ok(next) })
     }
 }
@@ -756,36 +758,116 @@ impl WebSocketTransport for MockWs {
             .lock()
             .expect("calls lock")
             .push((url, token.expose().into()));
-        Box::pin(async {
-            Ok(Box::new(MockSocket {
-                sent: Arc::new(Mutex::new(Vec::new())),
-                next: Some(ConsoleMessage {
-                    kind: "console.output".into(),
-                    payload: json!({"chunk":"ok"}),
-                    ts: None,
-                }),
-            }) as Box<dyn ConsoleSocket>)
-        })
+        let socket = MockSocket {
+            sent: self.sent.clone(),
+            messages: self.messages.clone(),
+        };
+        Box::pin(async move { Ok(Box::new(socket) as Box<dyn ConsoleSocket>) })
     }
+}
+
+fn attach_frame(kind: &str, payload: serde_json::Value) -> ConsoleMessage {
+    ConsoleMessage {
+        kind: kind.into(),
+        payload,
+        ts: None,
+    }
+}
+
+fn console_client() -> Client<MockHttp> {
+    client(MockHttp::new([response(
+        r#"{"token":"glst_console","expires_in":10}"#,
+    )]))
 }
 
 #[tokio::test]
 async fn console_uses_server_side_short_token_and_bidirectional_socket() {
-    let http = MockHttp::new([response(r#"{"token":"glst_console","expires_in":10}"#)]);
-    let client = client(http);
-    let ws = MockWs::default();
-    let mut socket = client.connect_console(&ws, "6").await.expect("console");
-    socket.send_command("list".into()).await.expect("command");
+    let ws = MockWs {
+        messages: VecDeque::from([
+            attach_frame("attach.started", json!({"session_id":"abc","server_id":6})),
+            attach_frame(
+                "attach.output",
+                json!({"session_id":"abc","data":"44GT44KT44Gr44Gh44GvCg=="}),
+            ),
+            attach_frame("attach.closed", json!({"session_id":"abc","exit_code":0})),
+        ]),
+        ..Default::default()
+    };
+    let mut socket = console_client()
+        .connect_console(&ws, "6")
+        .await
+        .expect("console");
+    for invalid in ["", " ", "list\nstop", "list\rstop", "\x03", "\x1b[A"] {
+        assert_eq!(
+            socket.send_command(invalid).await,
+            Err(GameApError::InvalidConsoleInput)
+        );
+    }
     assert_eq!(
-        socket.next().await.expect("stream").expect("message").kind,
-        "console.output"
+        socket.send_command(&"x".repeat(8192)).await,
+        Err(GameApError::TransferTooLarge)
     );
+    socket.send_command("list").await.expect("command");
+    assert_eq!(
+        *ws.sent.lock().unwrap(),
+        [json!({"type":"attach.input","payload":{"data":"bGlzdAo="}}).to_string()]
+    );
+    assert_eq!(
+        socket.receive().await.unwrap().unwrap(),
+        "こんにちは\n".as_bytes()
+    );
+    assert_eq!(socket.receive().await.unwrap(), None);
     let calls = ws.calls.lock().expect("calls lock");
     assert_eq!(
         calls[0].0,
-        "wss://panel.example.test/api/ws/servers/6/console"
+        "wss://panel.example.test/api/ws/servers/6/attach"
     );
     assert_eq!(calls[0].1, "glst_console");
+}
+
+#[tokio::test]
+async fn console_requires_an_attachment_for_the_requested_server() {
+    for message in [
+        None,
+        Some(attach_frame("error", json!({"message":"failure"}))),
+        Some(attach_frame("attach.closed", json!({"session_id":"abc"}))),
+        Some(attach_frame(
+            "attach.started",
+            json!({"session_id":"","server_id":6}),
+        )),
+        Some(attach_frame(
+            "attach.started",
+            json!({"session_id":"abc","server_id":7}),
+        )),
+    ] {
+        let ws = MockWs {
+            messages: message.into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(console_client().connect_console(&ws, "6").await.is_err());
+        assert!(ws.sent.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn console_rejects_invalid_output_and_never_forwards_provider_errors() {
+    for message in [
+        attach_frame("error", json!({"message":"private provider details"})),
+        attach_frame("attach.output", json!({"session_id":"other","data":"eA=="})),
+        attach_frame("attach.output", json!({"session_id":"abc","data":"!"})),
+        attach_frame("attach.output", json!({"session_id":"abc"})),
+    ] {
+        let ws = MockWs {
+            messages: VecDeque::from([
+                attach_frame("attach.started", json!({"session_id":"abc","server_id":6})),
+                message,
+            ]),
+            ..Default::default()
+        };
+        let mut socket = console_client().connect_console(&ws, "6").await.unwrap();
+        let error = socket.receive().await.unwrap_err();
+        assert!(!error.to_string().contains("private provider details"));
+    }
 }
 
 #[tokio::test]
@@ -837,7 +919,7 @@ impl WebSocketTransport for FlakyWs {
             } else {
                 Ok(Box::new(MockSocket {
                     sent: Arc::new(Mutex::new(Vec::new())),
-                    next: None,
+                    messages: VecDeque::new(),
                 }) as Box<dyn ConsoleSocket>)
             }
         })

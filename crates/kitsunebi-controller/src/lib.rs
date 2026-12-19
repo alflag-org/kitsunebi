@@ -46,8 +46,8 @@ use kitsunebi_domain::{
     SftpScanSource as DomainSftpScanSource, StagedContentOwnership, StagedContentRef,
 };
 use kitsunebi_gameap::{
-    Capabilities, Client as GameApClient, ClientConfig as GameApClientConfig, ConsoleMessage,
-    ConsoleSocket, CreateExecutionRequest, GameApError, GameApWebSocketTransport, Lifecycle,
+    AttachedConsole, Capabilities, Client as GameApClient, ClientConfig as GameApClientConfig,
+    CreateExecutionRequest, GameApError, GameApWebSocketTransport, Lifecycle,
     LifecycleContractAttestation, ReqwestTransport as GameApHttpTransport, Secret as GameApSecret,
     TrustedDeploymentAssertion,
 };
@@ -1978,19 +1978,14 @@ impl ExecutionBackend for GameApExecutionBackend {
     async fn command(
         &self,
         binding: &GameAPBinding,
-        masked_command: &str,
+        command: &str,
     ) -> Result<(), ApplicationError> {
         let mut socket = self
             .client
             .connect_console(&self.websocket, Self::binding_id(binding))
             .await
             .map_err(Self::map_error)?;
-        // GameAP's public WS protocol accepts a command message; the socket is
-        // closed immediately after the one-shot application command.
-        socket
-            .send_command(masked_command.to_owned())
-            .await
-            .map_err(Self::map_error)
+        socket.send_command(command).await.map_err(Self::map_error)
     }
     async fn open_console(
         &self,
@@ -2006,13 +2001,14 @@ impl ExecutionBackend for GameApExecutionBackend {
 }
 
 struct GameApExecutionConsole {
-    socket: Box<dyn ConsoleSocket>,
+    socket: AttachedConsole,
 }
 
 #[cfg(test)]
 fn gameap_api_error(error: GameApError) -> ApiError {
     match error {
         GameApError::InvalidPath => ApiError::InvalidRequest("invalid file path"),
+        GameApError::InvalidConsoleInput => ApiError::InvalidRequest("invalid console command"),
         GameApError::TransferTooLarge => ApiError::PayloadTooLarge,
         GameApError::Http { kind, .. } => match kind {
             kitsunebi_gameap::HttpErrorKind::Unauthorized => ApiError::Unauthorized,
@@ -2035,20 +2031,14 @@ fn gameap_api_error(error: GameApError) -> ApiError {
 impl application::ExecutionConsole for GameApExecutionConsole {
     async fn send(&mut self, command: &str) -> Result<(), ApplicationError> {
         self.socket
-            .send_command(command.to_owned())
+            .send_command(command)
             .await
             .map_err(GameApExecutionBackend::map_error)
     }
     async fn receive(&mut self) -> Result<Option<Vec<u8>>, ApplicationError> {
         self.socket
-            .next()
+            .receive()
             .await
-            .map(|message| {
-                message.map(|message| match console_message(message) {
-                    ConsoleFrame::Text(text) => text.into_bytes(),
-                    ConsoleFrame::Binary(bytes) => bytes,
-                })
-            })
             .map_err(GameApExecutionBackend::map_error)
     }
     async fn close(&mut self) -> Result<(), ApplicationError> {
@@ -8173,9 +8163,6 @@ impl ConsoleSession for GameApConsoleSession {
             )
             .await;
     }
-}
-fn console_message(message: ConsoleMessage) -> ConsoleFrame {
-    ConsoleFrame::Text(serde_json::to_string(&message.payload).unwrap_or_else(|_| "{}".into()))
 }
 
 pub struct MysqlOperationStream {

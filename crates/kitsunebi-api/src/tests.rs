@@ -818,6 +818,18 @@ async fn console_upgrade_negotiates_read_only_from_the_servers_grant() {
             if let Some(protocol) = expected {
                 assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
                 assert_eq!(response.headers()["sec-websocket-protocol"], protocol);
+                // A 101 response precedes construction of the WebSocket. The empty
+                // test console must reach the relay and send an unmasked close frame.
+                let mut socket = response.upgrade().await.unwrap();
+                let mut close = [0; 2];
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::io::AsyncReadExt::read_exact(&mut socket, &mut close),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(close, [0x88, 0x00]);
             } else {
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
             }

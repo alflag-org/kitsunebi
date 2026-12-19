@@ -1651,39 +1651,15 @@ impl ExecutionBackend for GameApExecutionBackend {
             )
             .await
             .map_err(Self::map_error)?;
-        let prefix = if path.is_empty() || path == "." {
-            String::new()
-        } else {
-            format!("{path}/")
-        };
-        if content.kind == "file" {
-            // A direct file lookup may include text in the provider response.
-            // Do not issue a second request or represent it as a directory.
-            return Ok(vec![FileListingEntry {
-                path: path.into(),
+        Ok(content
+            .into_entries()
+            .map(|entry| FileListingEntry {
+                path: entry.path,
                 classification: FileClassification::Unknown,
-                size: content
-                    .content
-                    .as_ref()
-                    .map_or(0, |value| value.len() as u64),
-                is_directory: false,
-            }]);
-        }
-        content
-            .items
-            .into_iter()
-            .map(|entry| {
-                let entry_path = format!("{prefix}{}", entry.name);
-                kitsunebi_gameap::validate_relative_path(&entry_path)
-                    .map_err(|_| ApplicationError::Conflict("invalid provider file path"))?;
-                Ok(FileListingEntry {
-                    path: entry_path,
-                    classification: FileClassification::Unknown,
-                    size: entry.size,
-                    is_directory: entry.kind == "directory",
-                })
+                size: entry.size,
+                is_directory: entry.kind == "dir",
             })
-            .collect()
+            .collect())
     }
 
     async fn read_file(
@@ -1691,17 +1667,7 @@ impl ExecutionBackend for GameApExecutionBackend {
         binding: &GameAPBinding,
         path: &str,
     ) -> Result<Vec<u8>, ApplicationError> {
-        // The public content endpoint is text-oriented. Binary mutations use
-        // the official download operation instead; trying the text endpoint
-        // first preserves the cheaper path for ordinary configuration files.
-        let bytes = match self.client.read_file(Self::binding_id(binding), path).await {
-            Ok(value) => value.into_bytes(),
-            Err(_) => self
-                .client
-                .download_file(Self::binding_id(binding), path)
-                .await
-                .map_err(Self::map_error)?,
-        };
+        let bytes = self.download(binding, path).await?;
         self.remember_snapshot(binding, path, &bytes);
         Ok(bytes)
     }
@@ -6522,11 +6488,11 @@ impl RollbackStepPort for ControllerStepPort {
                 }
                 // The source must still be absent and the destination must
                 // still contain the moved digest before restoring either side.
-                if !self
+                if self
                     .execution
-                    .files(binding, &inverse.path)
+                    .observe_file_optional(binding, &inverse.path)
                     .await?
-                    .is_empty()
+                    .is_some()
                 {
                     return Err(ApplicationError::RollbackConflict(
                         "file move source changed before rollback".into(),
@@ -6701,7 +6667,11 @@ impl RollbackStepPort for ControllerStepPort {
                                 ),
                             )?;
                             if !inverse.prior_exists
-                                || !self.execution.files(binding, from).await?.is_empty()
+                                || self
+                                    .execution
+                                    .observe_file_optional(binding, from)
+                                    .await?
+                                    .is_some()
                             {
                                 return Err(ApplicationError::RollbackConflict(
                                     "file batch move source changed before rollback".into(),

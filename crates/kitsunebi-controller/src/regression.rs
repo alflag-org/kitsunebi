@@ -32,21 +32,17 @@ async fn fixture(failure: bool) -> Fixture {
             let (status, value) = if uri.path().contains("/plugins/") {
                 (StatusCode::NOT_FOUND, json!({"error": "plugin absent"}))
             } else if uri.path().ends_with("/content") {
-                if uri.query().is_some_and(|v| v.contains("selected.conf")) {
-                    (
-                        StatusCode::OK,
-                        json!({"type":"file", "content":"selected=true\n"}),
-                    )
-                } else {
-                    (
-                        StatusCode::OK,
-                        json!({"type":"directory", "items":[
-                            {"name":"selected.conf", "type":"file", "size":14},
-                            {"name":"large.jar", "type":"file", "size":5000000000u64},
-                            {"name":"world", "type":"directory", "size":0}
-                        ]}),
-                    )
-                }
+                (
+                    StatusCode::OK,
+                    json!({
+                        "result": {"status": "success", "message": null},
+                        "directories": [{"path":"world", "basename":"world", "type":"dir", "timestamp":1797711879}],
+                        "files": [
+                            {"path":"selected.conf", "basename":"selected.conf", "type":"file", "size":14},
+                            {"path":"large.jar", "basename":"large.jar", "type":"file", "size":5000000000u64}
+                        ],
+                    }),
+                )
             } else if failure {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -71,6 +67,24 @@ async fn fixture(failure: bool) -> Fixture {
             (status, Json(value))
         }
     }));
+    let downloads = requests.clone();
+    let router = router.route(
+        "/api/file-manager/6/download",
+        axum::routing::get(move |uri: Uri, headers: axum::http::HeaderMap| async move {
+            downloads.lock().unwrap().push(uri.to_string());
+            if headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                != Some("Bearer fixture")
+            {
+                return (StatusCode::UNAUTHORIZED, "");
+            }
+            if uri.query() != Some("disk=server&path=selected.conf") {
+                return (StatusCode::BAD_REQUEST, "");
+            }
+            (StatusCode::OK, "selected=true\n")
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -151,8 +165,15 @@ async fn listing_uses_metadata_and_read_fetches_only_selected_file() {
     let fixture = fixture(false).await;
     let entries = fixture.backend.files(&binding(), ".").await.unwrap();
     assert_eq!(entries.len(), 3);
-    assert_eq!(entries[1].size, 5_000_000_000);
-    assert!(entries[2].is_directory);
+    assert_eq!(entries[0].path, "world");
+    assert!(entries[0].is_directory);
+    assert_eq!(entries[1].path, "selected.conf");
+    assert_eq!(entries[2].size, 5_000_000_000);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.classification == FileClassification::Unknown)
+    );
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     assert_eq!(
         fixture
@@ -163,9 +184,46 @@ async fn listing_uses_metadata_and_read_fetches_only_selected_file() {
         b"selected=true\n"
     );
     let requests = fixture.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].contains("selected.conf"));
-    assert!(requests.iter().all(|path| !path.contains("download")));
+    assert_eq!(
+        *requests,
+        [
+            "/api/file-manager/6/content",
+            "/api/file-manager/6/download?disk=server&path=selected.conf",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn streamed_downloads_use_the_same_authenticated_route_and_size_limit() {
+    let fixture = fixture(false).await;
+    let client = &fixture.backend.client;
+    let mut bytes = Vec::new();
+    let digest = client
+        .download_file_to("6", "selected.conf", &mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"selected=true\n");
+    assert_eq!(digest, kitsunebi_gameap::sha256_hex(&bytes));
+
+    let base = client.base_url().as_str();
+    let limited = GameApClient::new(
+        base,
+        GameApSecret::new("fixture"),
+        GameApHttpTransport::new(base, GameApClientConfig::default()).unwrap(),
+    )
+    .unwrap()
+    .with_config(GameApClientConfig {
+        max_download_bytes: 4,
+        ..Default::default()
+    });
+    let mut destination = Vec::new();
+    let error = limited
+        .download_file_to("6", "selected.conf", &mut destination)
+        .await
+        .unwrap_err();
+    assert_eq!(error, GameApError::TransferTooLarge);
+    assert!(destination.len() <= 4);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
 }
 
 struct Deny;

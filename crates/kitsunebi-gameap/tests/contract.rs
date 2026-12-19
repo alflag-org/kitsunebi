@@ -297,16 +297,43 @@ async fn lifecycle_times_out_on_a_stuck_task_or_stale_status() {
     }
 }
 
+fn directory_listing(paths: &[&str]) -> Result<HttpResponse, TransportError> {
+    let files = paths
+        .iter()
+        .map(|path| {
+            json!({
+                "path": path,
+                "basename": path.rsplit('/').next().unwrap(),
+                "type": "file",
+                "size": 5,
+                "timestamp": 1797711879,
+            })
+        })
+        .collect::<Vec<_>>();
+    response(
+        json!({
+            "result": {"status": "success", "message": null},
+            "directories": [],
+            "files": files,
+        })
+        .to_string(),
+    )
+}
+
 #[tokio::test]
-async fn file_operations_use_file_manager_and_short_token_query() {
+async fn file_operations_use_directory_metadata_and_authenticated_downloads() {
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
+        directory_listing(&["config/server.properties"]),
+        response("hello"),
         response(r#"{"status":"ok"}"#),
         response(r#"{"status":"ok"}"#),
-        response(r#"{"token":"glst_file_token","expires_in":10}"#),
-        response(b"payload".to_vec()),
+        response(vec![0xff, 0x00]),
     ]);
     let client = client(mock.clone());
+    let listing = client.list_files("6", "config").await.expect("list");
+    assert_eq!(listing.files.len(), 1);
+    assert_eq!(listing.files[0].path, "config/server.properties");
+    assert_eq!(listing.files[0].size, 5);
     assert_eq!(
         client
             .read_file("6", "config/server.properties")
@@ -327,24 +354,107 @@ async fn file_operations_use_file_manager_and_short_token_query() {
             .download_file("6", "config/server.properties")
             .await
             .expect("download"),
-        b"payload"
+        [0xff, 0x00]
     );
     let requests = mock.requests();
-    assert_eq!(
-        requests[0].path,
-        "/api/file-manager/6/content?path=config%2Fserver.properties"
+    assert_eq!(requests[0].path, "/api/file-manager/6/content?path=config");
+    assert_eq!(requests[2].path, "/api/file-manager/6/update-file");
+    assert_eq!(requests[3].path, "/api/file-manager/6/rename");
+    for request in [&requests[1], &requests[4]] {
+        assert_eq!(request.method, "GET");
+        assert!(request.body.is_empty());
+        assert_eq!(
+            request.path,
+            "/api/file-manager/6/download?disk=server&path=config%2Fserver.properties"
+        );
+        assert_eq!(request.authorization, "Bearer pat_secret");
+        assert!(!format!("{request:?}").contains("pat_secret"));
+    }
+}
+
+#[tokio::test]
+async fn file_listings_reject_invalid_or_out_of_scope_metadata() {
+    let mock = MockHttp::new([
+        directory_listing(&["config/../secret"]),
+        directory_listing(&["other/file"]),
+        directory_listing(&["config/nested/file"]),
+        response(
+            r#"{"result":{"status":"error","message":"sensitive"},"directories":[],"files":[]}"#,
+        ),
+        response(
+            r#"{"result":{"status":"success"},"directories":[{"type":"file","path":"config/a","basename":"a"}],"files":[]}"#,
+        ),
+    ]);
+    let client = client(mock.clone());
+    for _ in 0..5 {
+        let error = client.list_files("6", "config").await.unwrap_err();
+        assert!(matches!(
+            error,
+            GameApError::Decode(_) | GameApError::InvalidPath
+        ));
+        assert!(!format!("{error:?}").contains("sensitive"));
+    }
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|request| request.path.ends_with("/content?path=config"))
     );
-    assert_eq!(requests[0].method, "GET");
-    assert!(requests[0].body.is_empty());
-    assert_eq!(requests[1].path, "/api/file-manager/6/update-file");
-    assert_eq!(requests[2].path, "/api/file-manager/6/rename");
-    assert_eq!(requests[3].path, "/api/auth/short-lived-token");
-    assert!(requests[3].body.is_empty());
+}
+
+#[tokio::test]
+async fn file_reads_validate_paths_size_and_utf8_without_retrying() {
+    let mock = MockHttp::new([
+        response(vec![0xff]),
+        response("large"),
+        http_response(403, ""),
+    ]);
+    let client = client(mock.clone()).with_config(kitsunebi_gameap::ClientConfig {
+        max_download_bytes: 4,
+        ..Default::default()
+    });
     assert_eq!(
-        requests[4].path,
-        "/api/file-manager/6/download?path=config%2Fserver.properties&token=glst_file_token"
+        client.download_file("6", "../a").await,
+        Err(GameApError::InvalidPath)
     );
-    assert!(requests[4].authorization.is_empty());
+    assert_eq!(
+        client.file_metadata("6", "/a").await,
+        Err(GameApError::InvalidPath)
+    );
+    assert!(matches!(
+        client.read_file("6", "a").await,
+        Err(GameApError::Decode(_))
+    ));
+    assert_eq!(
+        client.read_file("6", "a").await,
+        Err(GameApError::TransferTooLarge)
+    );
+    assert!(matches!(
+        client.read_file("6", "a").await,
+        Err(GameApError::Http { status: 403, .. })
+    ));
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn directory_and_absent_file_observations_never_download_other_entries() {
+    let mock = MockHttp::new([
+        response(
+            r#"{"result":{"status":"success"},"directories":[{"path":"config","basename":"config","timestamp":1797711879,"type":"dir"}],"files":[]}"#,
+        ),
+        directory_listing(&["config/other"]),
+    ]);
+    let client = client(mock.clone());
+    let directory = client.file_metadata("6", "config").await.unwrap();
+    assert!(directory.is_directory);
+    assert_eq!(directory.hash, None);
+    assert_eq!(directory.modified.as_deref(), Some("1797711879"));
+    assert!(matches!(
+        client.observe_file("6", "config/missing").await,
+        Err(GameApError::Http { status: 404, .. })
+    ));
+    let requests = mock.requests();
+    assert_eq!(requests[0].path, "/api/file-manager/6/content");
+    assert_eq!(requests[1].path, "/api/file-manager/6/content?path=config");
 }
 
 #[tokio::test]
@@ -384,14 +494,12 @@ async fn quarantine_labels_are_mapped_to_the_public_file_rename_kind() {
 #[tokio::test]
 async fn checked_move_uses_digest_cas_and_post_move_observations() {
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source","expires_in":10}"#),
+        directory_listing(&["config/server.properties"]),
         response(b"hello".to_vec()),
         http_response(404, r#"{"error":"file not found"}"#),
         response(r#"{"status":"renamed"}"#),
-        http_response(404, r#"{"error":"file not found"}"#),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_destination","expires_in":10}"#),
+        directory_listing(&[]),
+        directory_listing(&[".kitsunebi-quarantine/abc"]),
         response(b"hello".to_vec()),
     ]);
     let client = client(mock.clone());
@@ -418,7 +526,7 @@ async fn checked_move_uses_digest_cas_and_post_move_observations() {
         Some(digest.as_str())
     );
     let requests = mock.requests();
-    let rename: serde_json::Value = serde_json::from_slice(&requests[4].body).expect("rename JSON");
+    let rename: serde_json::Value = serde_json::from_slice(&requests[3].body).expect("rename JSON");
     assert_eq!(rename["type"], "file");
     assert_eq!(rename["oldName"], "config/server.properties");
     assert_eq!(rename["newName"], destination);
@@ -429,17 +537,14 @@ async fn quarantine_file_moves_to_the_controller_owned_path_and_verifies_it() {
     let path = "config/server.properties";
     let quarantine = Client::<MockHttp>::quarantine_path(path).expect("quarantine path");
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source_initial","expires_in":10}"#),
+        directory_listing(&[path]),
         response(b"hello".to_vec()),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source_cas","expires_in":10}"#),
+        directory_listing(&[path]),
         response(b"hello".to_vec()),
         http_response(404, r#"{"error":"file not found"}"#),
         response(r#"{"status":"renamed"}"#),
-        http_response(404, r#"{"error":"file not found"}"#),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_destination","expires_in":10}"#),
+        directory_listing(&[]),
+        directory_listing(&[&quarantine]),
         response(b"hello".to_vec()),
     ]);
     let client = client(mock.clone());
@@ -452,7 +557,7 @@ async fn quarantine_file_moves_to_the_controller_owned_path_and_verifies_it() {
         Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
     );
     let requests = mock.requests();
-    let rename: serde_json::Value = serde_json::from_slice(&requests[7].body).expect("rename JSON");
+    let rename: serde_json::Value = serde_json::from_slice(&requests[5].body).expect("rename JSON");
     assert_eq!(rename["type"], "file");
     assert_eq!(rename["newName"], quarantine);
 }
@@ -471,14 +576,12 @@ async fn quarantine_path_and_reverse_move_are_deterministic() {
     assert!(Client::<MockHttp>::quarantine_path("../escape").is_err());
 
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source","expires_in":10}"#),
+        directory_listing(&[&quarantine]),
         response(b"hello".to_vec()),
         http_response(404, r#"{"error":"file not found"}"#),
         response(r#"{"status":"renamed"}"#),
-        http_response(404, r#"{"error":"file not found"}"#),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_destination","expires_in":10}"#),
+        directory_listing(&[]),
+        directory_listing(&[path]),
         response(b"hello".to_vec()),
     ]);
     let client = client(mock);

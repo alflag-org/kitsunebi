@@ -392,6 +392,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return
         download = self._match(path, r"/api/file-manager/([^/]+)/download$")
         if download:
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Bearer ") or auth.startswith("Bearer glst_") or "token" in query:
+                self._respond(403, json_bytes({"error": "server token required"}))
+                return
+            if query.get("disk") != ["server"]:
+                self._respond(400, json_bytes({"error": "server disk required"}))
+                return
             value = state.get("files", {}).get(download[0], {}).get(query.get("path", [""])[0])
             if value is None:
                 self._respond(404, json_bytes({"error": "file not found"}))
@@ -402,16 +409,25 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
     def _gameap_file_get(self, state: dict, server: str, path: str) -> None:
         files = state.get("files", {}).get(server, {})
-        if path in ("", "."):
-            items = [
-                {"name": name, "type": "file", "size": len(content.encode()), "modified": None}
-                for name, content in sorted(files.items())
-            ]
-            self._respond(200, json_bytes({"type": "directory", "items": items}))
-        elif path in files:
-            self._respond(200, json_bytes({"type": "file", "content": files[path]}))
-        else:
-            self._respond(404, json_bytes({"error": "file not found"}))
+        prefix = "" if path in ("", ".") else path + "/"
+        directories = {}
+        entries = []
+        for name, content in sorted(files.items()):
+            if not name.startswith(prefix):
+                continue
+            basename, sep, _ = name[len(prefix):].partition("/")
+            if sep:
+                directories[basename] = {"path": prefix + basename, "basename": basename, "type": "dir"}
+            else:
+                entries.append({"path": name, "basename": basename, "type": "file", "size": len(content.encode())})
+        if prefix and not directories and not entries:
+            self._respond(404, json_bytes({"error": "directory not found"}))
+            return
+        self._respond(200, json_bytes({
+            "result": {"status": "success", "message": None},
+            "directories": list(directories.values()),
+            "files": entries,
+        }))
 
     def _gameap_post(self, state: dict, path: str, body: bytes) -> None:
         try:

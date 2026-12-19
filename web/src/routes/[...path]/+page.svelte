@@ -10,7 +10,7 @@
 
   let { data }: { data: PageData } = $props();
   const server = $derived(data.servers.find(item => item.id === data.unitId));
-  const heading = $derived(server?.name ?? 'Servers');
+  const heading = $derived(server?.label ?? 'Servers');
 </script>
 
 <svelte:head><title>{heading} · Kitsunebi</title></svelte:head>
@@ -26,7 +26,7 @@
       <nav class="list-group" aria-label="Servers">
         {#each data.servers as item (item.id)}
           <a class="list-group-item list-group-item-action py-3 text-break"
-            href={'/' + data.tab.path + '?unit=' + encodeURIComponent(item.id)}>{item.name}</a>
+            href={'/' + data.tab.path + '?unit=' + encodeURIComponent(item.id)}>{item.label}</a>
         {/each}
       </nav>
     {:else}
@@ -49,7 +49,7 @@
     {#key data.unitId}
       {#if data.tab.path === 'console'}<ConsolePanel unitId={server.id} />
       {:else if data.tab.path === 'files'}<FilesPanel unitId={server.id} />
-      {:else}<LifecyclePanel unitId={server.id} />{/if}
+      {:else}<LifecyclePanel {server} />{/if}
     {/key}
   {/if}
 </main>

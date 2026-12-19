@@ -48,6 +48,29 @@ test('opens a named server directly and preserves the target across tabs, reload
   expect(requests.some((entry) => entry.includes('/u1/'))).toBe(false);
 });
 
+test('keeps identically named servers distinct through filtering and power confirmation', async ({ page }) => {
+  const requests = await install(page);
+  const name = 'Survival / main';
+  await page.route('**/api/v1/execution-units', route => route.fulfill({ json: [
+    { id: 'u1', name, service_id: 'one' }, { id: 'u2', name, service_id: 'two' }
+  ] }));
+  await page.route('**/u2/lifecycle/prepare', route => route.fulfill({ json: {
+    session_id: 'change', plan_id: 'plan', plan_hash: 'hash', expires_at: Math.floor(Date.now() / 1000) + 300,
+    target_name: name, running: true, action: 'restart', impact: 'Connected players will be disconnected.'
+  } }));
+  await page.goto('/execution-units?service=two');
+  const second = page.getByRole('link', { name: name + ' (u2)', exact: true });
+  await expect(second).toHaveAttribute('href', '/execution-units?unit=u2');
+  await second.click();
+  await expect(page.getByRole('heading', { name: name + ' (u2)', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Restart', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Restart ' + name + ' (u2)?', exact: true })).toBeVisible();
+  await page.getByRole('link', { name: /Servers$/ }).click();
+  await expect(page.getByRole('link', { name: name + ' (u1)', exact: true })).toBeVisible();
+  await expect(second).toBeVisible();
+  expect(requests.some(entry => entry.includes('/u1/'))).toBe(false);
+});
+
 test('handles read denial without loading private data or creating a session', async ({ page }) => {
   const requests = await install(page);
   await page.route('**/api/v1/execution-units', (route) => route.fulfill({ status: 403, json: { error: 'private-upstream-host' } }));

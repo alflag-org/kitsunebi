@@ -2,9 +2,11 @@
   import { onDestroy } from 'svelte';
   import { api, session } from '../api';
   import { operatorError } from '../errors';
+  import type { Server } from '../navigation';
   import type { Operation } from '../types';
 
-  export let unitId: string;
+  export let server: Server;
+  $: unitId = server.id;
 
   const actions = { start: 'Start', stop: 'Stop', restart: 'Restart' } as const;
   type Action = keyof typeof actions;
@@ -64,7 +66,7 @@
         return;
       }
       const preview = response.data;
-      if (!preview?.session_id || !preview.plan_id || !preview.plan_hash || !preview.target_name ||
+      if (!preview?.session_id || !preview.plan_id || !preview.plan_hash || preview.target_name !== server.name ||
           preview.action !== action || typeof preview.running !== 'boolean' || !Number.isFinite(preview.expires_at)) {
         error = 'The controller did not confirm the requested operation.';
         return;
@@ -112,7 +114,7 @@
     {@const review = confirmation}
     <div class="card">
       <div class="card-body">
-        <h2 class="h5 card-title">{actions[confirmation.preview.action]} {confirmation.preview.target_name}?</h2>
+        <h2 class="h5 card-title text-break">{actions[review.preview.action]} {server.label}?</h2>
         <p class="card-text">Currently {confirmation.preview.running ? 'running' : 'stopped'}. {confirmation.preview.impact}</p>
         <div class="d-flex flex-wrap gap-2">
           <button type="button" class="btn btn-primary" disabled={busy} onclick={() => execute(review)}>

@@ -40,6 +40,7 @@ test('protected files never expose content, including responses reclassified by 
   await page.goto('/files?unit=' + unit);
   await page.getByRole('link', { name: 'credentials.toml' }).click();
   await expect(page.getByText('File contents are protected.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Compare with baseline' })).toHaveCount(0);
   expect(requests.filter((entry) => entry.url.endsWith('/files/read'))).toHaveLength(0);
   await page.goBack();
   await page.getByRole('link', { name: 'secret.properties' }).click();
@@ -48,7 +49,44 @@ test('protected files never expose content, including responses reclassified by 
   await expect(page.getByRole('textbox', { name: 'File content' })).toHaveCount(0);
   await expect(page.locator('main')).not.toContainText('private-metadata-sentinel');
   await expect(page.getByRole('button', { name: 'Download' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Compare with baseline' })).toHaveCount(0);
   expect(requests.every((entry) => entry.method === 'GET')).toBe(true);
+});
+
+test('downloads only complete attachments and clears stale content after reclassification', async ({ page }) => {
+  await installMock(page);
+  const path = 'server.properties';
+  const downloads: string[] = [];
+  page.on('download', download => downloads.push(download.suggestedFilename()));
+  await page.route('**/api/v1/execution-units/*/files?**', route => json(route, [{ path, size: 1, is_directory: false, classification: 'managed' }]));
+  await page.route('**/files/read?**', route => json(route, { path, content_type: 'application/octet-stream', content: [65] }));
+  await page.route('**/files/diff?**', route => json(route, { path, before_digest: 'abc', changed: false }));
+  const endpoint = '**/files/download?**';
+  const headers = { 'content-disposition': 'attachment; filename="server.properties"' };
+  await page.route(endpoint, route => route.fulfill({ contentType: 'text/html', body: '<html>Sign in</html>' }));
+  await page.goto('/files?unit=' + unit + '&file=' + path);
+  const button = page.getByRole('button', { name: 'Download' });
+  await button.click();
+  await expect(page.getByRole('alert')).toContainText('did not return a file attachment');
+
+  await page.route(endpoint, route => route.fulfill({ headers, contentType: 'application/octet-stream', body: 'A' }));
+  await button.click();
+  await expect.poll(() => downloads).toEqual([path]);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.route(endpoint, route => route.fulfill({ status: 204, headers }));
+  await button.click();
+  await expect(page.getByRole('alert')).toContainText('did not return a file attachment');
+  await page.getByRole('button', { name: 'Compare with baseline' }).click();
+  await expect(page.getByText('Matches baseline.')).toBeVisible();
+
+  await page.route(endpoint, route => route.fulfill({ headers, contentType: 'application/vnd.kitsunebi.file-metadata', body: 'digest=abc' }));
+  await button.click();
+  await expect(page.getByText('File contents are protected.')).toBeVisible();
+  await expect(page.getByText('Matches baseline.')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'File content' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Compare with baseline' })).toHaveCount(0);
+  await expect(button).toHaveCount(0);
+  expect(downloads).toEqual([path]);
 });
 
 test('folder and file URLs restore the correct server and content without staging changes', async ({ page }) => {
@@ -156,6 +194,19 @@ test('each power control reviews the requested action on the selected server', a
     await page.getByRole('button', { name: 'Cancel' }).click();
   }
   expect(requests.some((entry) => entry.url.endsWith('/execute-lifecycle'))).toBe(false);
+});
+
+test('a renamed target needs a fresh review', async ({ page }) => {
+  await installMock(page);
+  await page.route('**/lifecycle/prepare', route => json(route, {
+    session_id: sessionId, plan_id: planId, plan_hash: persistedPlanHash,
+    expires_at: Math.floor(Date.now() / 1000) + 300, target_name: 'Different server',
+    running: true, action: 'restart', impact: 'Connected players will be disconnected.'
+  }));
+  await page.goto('/execution-units?unit=' + unit);
+  await page.getByRole('button', { name: 'Restart', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('did not confirm');
+  await expect(page.getByRole('button', { name: 'Confirm restart' })).toHaveCount(0);
 });
 
 test('routine permission denial stops before confirmation', async ({ page }) => {

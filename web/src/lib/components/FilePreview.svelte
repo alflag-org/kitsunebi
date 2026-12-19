@@ -53,13 +53,21 @@
     downloadError = '';
     downloading = true;
     try {
-      const response = await fetch('/api/v1' + endpoint('download'), { credentials: 'same-origin', signal: lifetime.signal });
+      const response = await fetch('/api/v1' + endpoint('download'), {
+        credentials: 'same-origin', redirect: 'error', signal: lifetime.signal
+      });
       if (!response.ok) {
         downloadError = operatorError({ status: response.status, message: '' });
         return;
       }
       if (metadata(response.headers.get('content-type'))) {
+        comparison = undefined;
         preview = Promise.resolve({ protected: true });
+        return;
+      }
+      const disposition = response.headers.get('content-disposition')?.split(';', 1)[0].trim().toLowerCase();
+      if (response.status !== 200 || disposition !== 'attachment') {
+        downloadError = 'The controller did not return a file attachment.';
         return;
       }
       const blob = await response.blob();
@@ -81,17 +89,13 @@
   {:then result}
     {#if 'error' in result}
       <ErrorAlert title="Could not read file" detail={operatorError(result.error)} onRetry={canRetryRead(result.error) ? load : undefined} />
+    {:else if 'protected' in result}
+      <p>File contents are protected.</p>
     {:else}
-      {#if 'protected' in result}
-        <p>File contents are protected.</p>
-      {:else}
-        {#if 'binary' in result}<p>Binary file.</p>
-        {:else}<textarea aria-label="File content" class="form-control font-monospace bg-body-tertiary mb-3" readonly rows="18" spellcheck="false" value={result.text}></textarea>{/if}
-      {/if}
+      {#if 'binary' in result}<p>Binary file.</p>
+      {:else}<textarea aria-label="File content" class="form-control font-monospace bg-body-tertiary mb-3" readonly rows="18" spellcheck="false" value={result.text}></textarea>{/if}
       <div class="d-flex flex-wrap gap-2">
-        {#if !('protected' in result)}
-          <button class="btn btn-secondary" type="button" disabled={downloading} onclick={download}>Download</button>
-        {/if}
+        <button class="btn btn-secondary" type="button" disabled={downloading} onclick={download}>Download</button>
         {#if !comparison}<button class="btn btn-secondary" type="button" onclick={compare}>Compare with baseline</button>{/if}
       </div>
     {/if}

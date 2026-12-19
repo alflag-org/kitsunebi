@@ -1093,7 +1093,6 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
- "kitsunebi-application",
  "kitsunebi-domain",
  "reqwest",
  "serde",
@@ -1241,7 +1240,6 @@ version = "0.3.0"
 dependencies = [
  "futures-util",
  "hex",
- "kitsunebi-application",
  "kitsunebi-domain",
  "reqwest",
  "serde",

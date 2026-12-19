@@ -703,6 +703,8 @@ impl AccessChecker {
             "backups" => ResourceKind::BackupReference,
             "audit-events" => ResourceKind::AuditEvent,
             "execution-units" => ResourceKind::GameAPBinding,
+            "sftp-endpoints" => ResourceKind::SftpEndpoint,
+            "sftp-scans" => ResourceKind::SftpScan,
             _ => return None,
         })
     }
@@ -755,7 +757,17 @@ impl AccessChecker {
         let services = self
             .resource_services(resource, id, actor_id, permission)
             .await?;
-        self.authorized_service_ids_for(actor_id, &services, permission)
+        let authorized = self
+            .authorized_service_ids_for(actor_id, &services, permission)
+            .await?;
+        // A collection-level route check can succeed on another service.
+        // Keep the file and metadata permissions on the same owner.
+        let metadata_permission = match (resource, permission) {
+            ("sftp-endpoints", ApiPermission::FilesRead) => ApiPermission::EndpointRead,
+            ("sftp-scans", ApiPermission::FilesRead) => ApiPermission::ServiceRead,
+            _ => return Ok(authorized),
+        };
+        self.authorized_service_ids_for(actor_id, &authorized, metadata_permission)
             .await
     }
 
@@ -8680,6 +8692,16 @@ impl MysqlManagement {
         })
     }
 
+    fn sftp_scan_resource(scan: kitsunebi_domain::SftpScan) -> Result<ResourceDto, ApiError> {
+        let dto = Self::sftp_scan_dto(scan);
+        let mut fields = serde_json::to_value(&dto).map_err(|_| ApiError::Backend)?;
+        fields
+            .as_object_mut()
+            .ok_or(ApiError::Backend)?
+            .remove("id");
+        Ok(ResourceDto { id: dto.id, fields })
+    }
+
     fn sftp_scan_dto(scan: kitsunebi_domain::SftpScan) -> SftpScanDto {
         SftpScanDto {
             id: scan.id.as_uuid().to_string(),
@@ -9054,7 +9076,8 @@ impl ManagementApi for MysqlManagement {
                     .map_err(application_error)?;
                 let mut result = Vec::new();
                 for session in sessions {
-                    if !authorized_services.contains(&self.session_service(&session).await?) {
+                    let service = self.session_service(&session).await?;
+                    if !authorized_services.contains(&service) {
                         continue;
                     }
                     for scan in self
@@ -9063,11 +9086,9 @@ impl ManagementApi for MysqlManagement {
                         .await
                         .map_err(|_| ApiError::Backend)?
                     {
-                        result.push(ResourceDto {
-                            id: scan.id.as_uuid().to_string(),
-                            fields: serde_json::to_value(Self::sftp_scan_dto(scan))
-                                .map_err(|_| ApiError::Backend)?,
-                        });
+                        if scan.service_id == service {
+                            result.push(Self::sftp_scan_resource(scan)?);
+                        }
                     }
                 }
                 Ok(result)
@@ -9221,14 +9242,7 @@ impl ManagementApi for MysqlManagement {
                     .await
                     .map_err(|_| ApiError::NotFound)?
                     .ok_or(ApiError::NotFound)?;
-                self.checker
-                    .authorize(actor, resource, Some(id), ApiPermission::FilesRead)
-                    .await?;
-                Ok(ResourceDto {
-                    id: id.into(),
-                    fields: serde_json::to_value(Self::sftp_scan_dto(scan))
-                        .map_err(|_| ApiError::Backend)?,
-                })
+                Self::sftp_scan_resource(scan)
             }
             _ => Err(ApiError::NotFound),
         }
@@ -9501,15 +9515,15 @@ impl ManagementApi for MysqlManagement {
         let endpoint_id = Uuid::parse_str(id)
             .map(kitsunebi_domain::SftpEndpointId::from_uuid)
             .map_err(|_| ApiError::NotFound)?;
+        self.checker
+            .authorize(actor, "sftp-endpoints", Some(id), ApiPermission::FilesRead)
+            .await?;
         let endpoint = self
             .storage
             .get_sftp_endpoint(endpoint_id)
             .await
             .map_err(|_| ApiError::Backend)?
             .ok_or(ApiError::NotFound)?;
-        self.checker
-            .authorize(actor, "sftp-endpoints", Some(id), ApiPermission::FilesRead)
-            .await?;
         Ok(SftpEndpointDto {
             id: endpoint.id.as_uuid().to_string(),
             service_id: endpoint.service_id.as_uuid().to_string(),
@@ -9528,6 +9542,10 @@ impl ManagementApi for MysqlManagement {
         payload: SftpScanPayload,
         context: MutationContext,
     ) -> Result<SftpScanDto, ApiError> {
+        if context.actor.subject != actor.subject || payload.endpoint_id != endpoint_id {
+            return Err(ApiError::NotFound);
+        }
+        let actor = actor_id(actor)?;
         let endpoint = Uuid::parse_str(endpoint_id)
             .map(kitsunebi_domain::SftpEndpointId::from_uuid)
             .map_err(|_| ApiError::NotFound)?;
@@ -9536,36 +9554,37 @@ impl ManagementApi for MysqlManagement {
             .map(BindingId::from_uuid)
             .map_err(|_| ApiError::InvalidRequest("execution_binding_id"))?;
         let session = Self::session_id(&payload.change_session_id)?;
-        let session_record = self
+        // The application rechecks scope when saving the scan. Resolve it here
+        // as well, before fetching any file observations from GameAP.
+        let metadata = self
             .storage
-            .get_change_session_for_actor(session, actor_id(actor)?)
+            .get_sftp_endpoint(endpoint)
             .await
             .map_err(|_| ApiError::Backend)?
             .ok_or(ApiError::NotFound)?;
-        let cluster = session_record.target_cluster;
+        if metadata.service_id != service || metadata.execution_binding_id != binding {
+            return Err(ApiError::NotFound);
+        }
+        for permission in [ApiPermission::ChangePlan, ApiPermission::FilesRead] {
+            if !self.checker.allows(actor, service, permission).await? {
+                return Err(ApiError::NotFound);
+            }
+        }
+        let session_record = self
+            .storage
+            .get_change_session_for_actor(session, actor)
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .ok_or(ApiError::NotFound)?;
+        if !session_record.is_active() || self.session_service(&session_record).await? != service {
+            return Err(ApiError::NotFound);
+        }
         let binding_record = self
             .app
             .repository
-            .gameap_binding(binding, service, cluster)
+            .gameap_binding(binding, service, session_record.target_cluster)
             .await
             .map_err(application_error)?;
-        // SFTP is an out-of-band observation path.  For paths that still
-        // exist, capture the provider hash through GameAP before persisting
-        // the metadata scan; the API never claims realtime SFTP auditing.
-        for changed in &payload.changed_paths {
-            if !matches!(changed.kind, kitsunebi_api::dto::SftpChangeKind::Removed) {
-                let observed = self
-                    .execution
-                    .download(&binding_record, &changed.path)
-                    .await
-                    .map_err(application_error)?;
-                if changed.after_digest.as_deref()
-                    != Some(kitsunebi_gameap::sha256_hex(&observed).as_str())
-                {
-                    return Err(ApiError::Conflict);
-                }
-            }
-        }
         let changed_paths = payload
             .changed_paths
             .into_iter()
@@ -9605,13 +9624,27 @@ impl ManagementApi for MysqlManagement {
                 .map_err(|_| ApiError::InvalidRequest("changed_paths"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        for changed in &changed_paths {
+            if changed.kind != DomainSftpChangeKind::Removed {
+                let observed = self
+                    .execution
+                    .download(&binding_record, &changed.path)
+                    .await
+                    .map_err(application_error)?;
+                if changed.after_digest.as_deref()
+                    != Some(kitsunebi_gameap::sha256_hex(&observed).as_str())
+                {
+                    return Err(ApiError::Conflict);
+                }
+            }
+        }
         let source = match payload.source {
             kitsunebi_api::dto::SftpScanSource::OutOfBand => DomainSftpScanSource::OutOfBand,
             kitsunebi_api::dto::SftpScanSource::Provisioning => DomainSftpScanSource::Provisioning,
             kitsunebi_api::dto::SftpScanSource::Operator => DomainSftpScanSource::Operator,
         };
         let mut request = SftpScanRequest {
-            actor: actor_id(actor)?,
+            actor,
             service,
             endpoint,
             binding,
@@ -9633,54 +9666,7 @@ impl ManagementApi for MysqlManagement {
         .record_scan(&request)
         .await
         .map_err(application_error)?;
-        let changed_paths = scan
-            .changed_paths
-            .iter()
-            .map(|path| SftpChangedPathDto {
-                path: path.path.clone(),
-                kind: match path.kind {
-                    DomainSftpChangeKind::Added => kitsunebi_api::dto::SftpChangeKind::Added,
-                    DomainSftpChangeKind::Modified => kitsunebi_api::dto::SftpChangeKind::Modified,
-                    DomainSftpChangeKind::Removed => kitsunebi_api::dto::SftpChangeKind::Removed,
-                },
-                before_digest: path.before_digest.clone(),
-                after_digest: path.after_digest.clone(),
-                classification: match path.classification {
-                    FileClassification::Managed => kitsunebi_api::dto::FileClassification::Managed,
-                    FileClassification::MutableConfig => {
-                        kitsunebi_api::dto::FileClassification::MutableConfig
-                    }
-                    FileClassification::Artifact => {
-                        kitsunebi_api::dto::FileClassification::Artifact
-                    }
-                    FileClassification::Generated => {
-                        kitsunebi_api::dto::FileClassification::Generated
-                    }
-                    FileClassification::State => kitsunebi_api::dto::FileClassification::State,
-                    FileClassification::Secret => kitsunebi_api::dto::FileClassification::Secret,
-                    FileClassification::Unknown => kitsunebi_api::dto::FileClassification::Unknown,
-                },
-            })
-            .collect();
-        Ok(SftpScanDto {
-            id: scan.id.as_uuid().to_string(),
-            endpoint_id: scan.endpoint_id.as_uuid().to_string(),
-            service_id: scan.service_id.as_uuid().to_string(),
-            execution_binding_id: scan.execution_binding_id.as_uuid().to_string(),
-            session_id: scan.session_id.as_uuid().to_string(),
-            before_manifest_hash: scan.before_manifest_hash,
-            after_manifest_hash: scan.after_manifest_hash,
-            changed_paths,
-            observed_at: scan.observed_at,
-            source: match scan.source {
-                DomainSftpScanSource::OutOfBand => kitsunebi_api::dto::SftpScanSource::OutOfBand,
-                DomainSftpScanSource::Provisioning => {
-                    kitsunebi_api::dto::SftpScanSource::Provisioning
-                }
-                DomainSftpScanSource::Operator => kitsunebi_api::dto::SftpScanSource::Operator,
-            },
-            request_hash: scan.request_hash,
-        })
+        Ok(Self::sftp_scan_dto(scan))
     }
     async fn begin_change_session(
         &self,
@@ -11009,6 +10995,43 @@ mod tests {
                 && grants[0].role == DomainRole::Operator
                 && grants[0].permissions == vec![DomainPermission::FilesWrite]
         ));
+    }
+
+    #[test]
+    fn sftp_items_resolve_through_their_own_service_bindings() {
+        assert_eq!(
+            AccessChecker::resource_kind("sftp-endpoints"),
+            Some(ResourceKind::SftpEndpoint)
+        );
+        assert_eq!(
+            AccessChecker::resource_kind("sftp-scans"),
+            Some(ResourceKind::SftpScan)
+        );
+    }
+
+    #[test]
+    fn sftp_scan_resource_has_the_same_fields_as_the_submission_response() {
+        let scan = kitsunebi_domain::SftpScan {
+            id: kitsunebi_domain::SftpScanId::new(),
+            endpoint_id: kitsunebi_domain::SftpEndpointId::new(),
+            service_id: ServiceId::new(),
+            execution_binding_id: BindingId::new(),
+            session_id: ChangeSessionId::new(),
+            before_manifest_hash: "a".repeat(64),
+            after_manifest_hash: "b".repeat(64),
+            changed_paths: Vec::new(),
+            observed_at: 1,
+            source: DomainSftpScanSource::OutOfBand,
+            idempotency_key: "scan-request".into(),
+            request_hash: "c".repeat(64),
+        };
+        let expected = MysqlManagement::sftp_scan_dto(scan.clone());
+        let resource = MysqlManagement::sftp_scan_resource(scan).unwrap();
+        let bytes = serde_json::to_vec(&resource).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<SftpScanDto>(&bytes).unwrap(),
+            expected
+        );
     }
 
     #[test]

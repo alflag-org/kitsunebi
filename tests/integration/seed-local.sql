@@ -1,5 +1,5 @@
 -- Deterministic local policy and topology fixture. Provider credentials remain
--- compose-only; every object here is non-secret and scoped to service A.
+-- compose-only. The two services exercise independent permission scopes.
 SET FOREIGN_KEY_CHECKS = 1;
 
 INSERT IGNORE INTO networks (id, `key`, display_name, metadata)
@@ -55,3 +55,15 @@ VALUES ('00000000-0000-4000-8000-000000000013', '00000000-0000-4000-8000-0000000
 -- grant names the same service as the lifecycle operation.
 INSERT IGNORE INTO access_policies (id, `key`, policy)
 VALUES ('00000000-0000-4000-8000-000000000014', 'fixture-detached-approval', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["change.approve"]}]');
+
+-- Both operators may read endpoint metadata on A, but the limited operator
+-- has file access only on B. No service grants it both permissions.
+INSERT IGNORE INTO access_policies (id, `key`, policy) VALUES
+('00000000-0000-4000-8000-000000000015', 'fixture-endpoint-read-a', '[{"actor":"00000000-0000-4000-8000-0000000000aa","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["endpoint.read"]},{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["endpoint.read"]}]'),
+('00000000-0000-4000-8000-000000000016', 'fixture-file-read-b', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000b1","permissions":["files.read"]}]');
+INSERT IGNORE INTO access_policy_bindings (id, policy_id, service_id) VALUES
+('00000000-0000-4000-8000-000000000017', '00000000-0000-4000-8000-000000000015', '00000000-0000-4000-8000-0000000000a1'),
+('00000000-0000-4000-8000-000000000018', '00000000-0000-4000-8000-000000000016', '00000000-0000-4000-8000-0000000000b1');
+INSERT IGNORE INTO sftp_endpoints (id, service_id, execution_binding_id, host, port, root, provisioning_owned) VALUES
+('00000000-0000-4000-8000-0000000000a4', '00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a3', 'a.example.invalid', 22, '/srv/game', TRUE),
+('00000000-0000-4000-8000-0000000000b4', '00000000-0000-4000-8000-0000000000b1', '00000000-0000-4000-8000-0000000000b3', 'b.example.invalid', 22, '/srv/game', TRUE);

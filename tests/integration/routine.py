@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Routine operation regression against the disposable Compose controller."""
+import hashlib
 import json
 import os
 import uuid
@@ -12,10 +13,12 @@ ACTOR = "00000000-0000-4000-8000-0000000000aa"
 LIMITED = "00000000-0000-4000-8000-0000000000ab"
 
 
-def call(base, path, value=None, *, actor=ACTOR, csrf="", key=None, expected=200):
+def call(base, path, value=None, *, actor=ACTOR, csrf="", key=None, version=None, expected=200):
     headers = {"Content-Type": "application/json", "Origin": CONTROLLER,
                "X-Kitsunebi-Local-Subject": actor, "X-CSRF-Token": csrf,
                "Idempotency-Key": key or str(uuid.uuid4())}
+    if version is not None:
+        headers["If-Match"] = f'"{version}"'
     request = Request(base + path, data=None if value is None else json.dumps(value).encode(), headers=headers)
     try:
         response = urlopen(request, timeout=30)
@@ -51,6 +54,46 @@ assert listing and all(entry["digest"] is None for entry in listing)
 file_requests = [e for e in events()[before:] if "/file-manager/" in e["path"]]
 assert len(file_requests) == 1 and "/content" in file_requests[0]["path"], file_requests
 call(CONTROLLER, "/api/v1/execution-units/6/files/read?path=configs%2Fexample.conf")
+
+
+def check_sftp():
+    endpoints = "/api/v1/sftp-endpoints"
+    endpoint_path = endpoints + "/00000000-0000-4000-8000-0000000000a4"
+    endpoint = call(CONTROLLER, endpoint_path)
+    assert call(CONTROLLER, endpoints) == [endpoint]
+    assert call(CONTROLLER, endpoints, actor=LIMITED) == []
+    call(CONTROLLER, endpoint_path, actor=LIMITED, expected=404)
+
+    target = {"service_id": endpoint["service_id"], "cluster_id": "00000000-0000-4000-8000-0000000000a2"}
+    session = call(CONTROLLER, "/api/v1/change-sessions", target, csrf=csrf)
+    limited = call(CONTROLLER, "/api/v1/change-sessions", target, actor=LIMITED, csrf=limited_csrf)
+    payload = {
+        "change_session_id": session["id"], "service_id": endpoint["service_id"],
+        "endpoint_id": endpoint["id"], "execution_binding_id": endpoint["execution_binding_id"],
+        "before_manifest_hash": "a" * 64, "after_manifest_hash": "b" * 64,
+        "observed_at": 1, "source": "operator",
+        "changed_paths": [{"path": "configs/example.conf", "kind": "modified",
+                           "before_digest": "c" * 64, "classification": "mutable_config",
+                           "after_digest": hashlib.sha256(b"fixture=true\n").hexdigest()}],
+    }
+    submission = endpoint_path + "/scan"
+    before = len(events())
+    call(CONTROLLER, submission, {**payload, "change_session_id": limited["id"]},
+         actor=LIMITED, csrf=limited_csrf, version=limited["version"], expected=404)
+    call(CONTROLLER, submission, {**payload, "execution_binding_id": "00000000-0000-4000-8000-0000000000b3"},
+         csrf=csrf, version=session["version"], expected=404)
+    assert not any(e["path"].endswith(("/download", "/short-lived-token")) for e in events()[before:])
+
+    scan = call(CONTROLLER, submission, payload, csrf=csrf, version=session["version"])
+    scans = "/api/v1/sftp-scans"
+    assert scan["changed_paths"] == payload["changed_paths"]
+    assert scan in call(CONTROLLER, scans)
+    assert scan == call(CONTROLLER, scans + "/" + scan["id"])
+    call(CONTROLLER, scans, actor=LIMITED, expected=404)
+    call(CONTROLLER, scans + "/" + scan["id"], actor=LIMITED, expected=404)
+
+
+check_sftp()
 
 for actor, token, unit, status in [(LIMITED, limited_csrf, "6", 404), (ACTOR, csrf, "7", 404)]:
     count = len(mutations())

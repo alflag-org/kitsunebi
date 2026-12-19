@@ -8237,16 +8237,12 @@ struct GameApHealthObservation {
     runtime_unknown: usize,
 }
 
-fn gameap_component_status(
-    observations: usize,
-    failures: usize,
-    bindings_query_failed: bool,
-) -> &'static str {
-    if bindings_query_failed || observations == 0 {
+fn gameap_component_status(bindings: usize, successes: usize, failures: usize) -> &'static str {
+    if successes == 0 && failures == 0 {
         "unknown"
-    } else if failures == 0 {
+    } else if successes == bindings {
         "ready"
-    } else if failures == observations {
+    } else if failures == bindings {
         "unavailable"
     } else {
         "degraded"
@@ -8273,7 +8269,7 @@ fn gameap_health_payload(observation: GameApHealthObservation) -> Value {
         "unavailable"
     } else if observation.binding_count == 0
         || observation.panel_failures > 0
-        || observation.daemon_failures > 0
+        || observation.daemon_successes != observation.binding_count
     {
         "degraded"
     } else {
@@ -8288,8 +8284,8 @@ fn gameap_health_payload(observation: GameApHealthObservation) -> Value {
         "panel": {
             "status": gameap_component_status(
                 observation.binding_count,
+                observation.panel_successes,
                 observation.panel_failures,
-                observation.bindings_query_failed,
             ),
             "observed": observation.panel_successes,
             "failures": observation.panel_failures,
@@ -8297,8 +8293,8 @@ fn gameap_health_payload(observation: GameApHealthObservation) -> Value {
         "daemon": {
             "status": gameap_component_status(
                 observation.binding_count,
+                observation.daemon_successes,
                 observation.daemon_failures,
-                observation.bindings_query_failed,
             ),
             "observed": observation.daemon_successes,
             "failures": observation.daemon_failures,
@@ -10084,16 +10080,13 @@ impl MysqlManagement {
                     observation.runtime_unknown += 1;
                 }
             }
-            if self
-                .execution
-                .client
-                .node_status(&binding.node_id)
-                .await
-                .is_ok()
-            {
-                observation.daemon_successes += 1;
-            } else {
-                observation.daemon_failures += 1;
+            match self.execution.client.node_status(&binding.node_id).await {
+                Ok(_) => observation.daemon_successes += 1,
+                // GameAP can deny the node probe to a PAT even when the daemon is running.
+                Err(GameApError::Http {
+                    status: 401 | 403, ..
+                }) => {}
+                Err(_) => observation.daemon_failures += 1,
             }
         }
         gameap_health_payload(observation)
@@ -10580,6 +10573,19 @@ mod tests {
         assert_eq!(degraded["panel"]["status"], "degraded");
         assert_eq!(degraded["daemon"]["status"], "ready");
         assert_eq!(degraded["runtime"]["status"], "unknown");
+
+        let denied = gameap_health_payload(GameApHealthObservation {
+            binding_count: 1,
+            panel_successes: 1,
+            runtime_running: 1,
+            ..Default::default()
+        });
+        assert_eq!(denied["status"], "degraded");
+        assert_eq!(denied["daemon"]["status"], "unknown");
+        assert_eq!(denied["daemon"]["failures"], 0);
+        assert_eq!(denied["runtime"]["status"], "running");
+        assert_eq!(gameap_component_status(2, 1, 0), "degraded");
+        assert_eq!(gameap_component_status(2, 0, 2), "unavailable");
 
         let no_bindings = gameap_health_payload(GameApHealthObservation::default());
         assert_eq!(no_bindings["status"], "degraded");

@@ -52,7 +52,8 @@ test('keeps identically named servers distinct through filtering and power confi
   const requests = await install(page);
   const name = 'Survival / main';
   await page.route('**/api/v1/execution-units', route => route.fulfill({ json: [
-    { id: 'u1', name, service_id: 'one' }, { id: 'u2', name, service_id: 'two' }
+    { id: 'u1', name, service_id: 'one' }, { id: 'u2', name, service_id: 'two' },
+    { id: 'u3', name: name + ' (u2)', service_id: 'one' }
   ] }));
   await page.route('**/u2/lifecycle/prepare', route => route.fulfill({ json: {
     session_id: 'change', plan_id: 'plan', plan_hash: 'hash', expires_at: Math.floor(Date.now() / 1000) + 300,
@@ -68,6 +69,7 @@ test('keeps identically named servers distinct through filtering and power confi
   await page.getByRole('link', { name: /Servers$/ }).click();
   await expect(page.getByRole('link', { name: name + ' (u1)', exact: true })).toBeVisible();
   await expect(second).toBeVisible();
+  await expect(page.getByRole('link', { name: name + ' (u2) (u3)', exact: true })).toBeVisible();
   expect(requests.some(entry => entry.includes('/u1/'))).toBe(false);
 });
 

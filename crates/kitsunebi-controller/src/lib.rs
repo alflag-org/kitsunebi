@@ -46,8 +46,8 @@ use kitsunebi_domain::{
     SftpScanSource as DomainSftpScanSource, StagedContentOwnership, StagedContentRef,
 };
 use kitsunebi_gameap::{
-    Capabilities, Client as GameApClient, ClientConfig as GameApClientConfig, ConsoleMessage,
-    ConsoleSocket, CreateExecutionRequest, GameApError, GameApWebSocketTransport, Lifecycle,
+    AttachedConsole, Capabilities, Client as GameApClient, ClientConfig as GameApClientConfig,
+    CreateExecutionRequest, GameApError, GameApWebSocketTransport, Lifecycle,
     LifecycleContractAttestation, ReqwestTransport as GameApHttpTransport, Secret as GameApSecret,
     TrustedDeploymentAssertion,
 };
@@ -1600,25 +1600,30 @@ impl ExecutionBackend for GameApExecutionBackend {
     async fn start(&self, binding: &GameAPBinding) -> Result<(), ApplicationError> {
         self.require_capability(kitsunebi_gameap::Capability::Lifecycle)?;
         self.client
-            .lifecycle(Self::binding_id(binding), Lifecycle::Start)
+            .lifecycle(
+                Self::binding_id(binding),
+                &binding.node_id,
+                Lifecycle::Start,
+            )
             .await
-            .map(|_| ())
             .map_err(Self::map_error)
     }
     async fn stop(&self, binding: &GameAPBinding) -> Result<(), ApplicationError> {
         self.require_capability(kitsunebi_gameap::Capability::Lifecycle)?;
         self.client
-            .lifecycle(Self::binding_id(binding), Lifecycle::Stop)
+            .lifecycle(Self::binding_id(binding), &binding.node_id, Lifecycle::Stop)
             .await
-            .map(|_| ())
             .map_err(Self::map_error)
     }
     async fn restart(&self, binding: &GameAPBinding) -> Result<(), ApplicationError> {
         self.require_capability(kitsunebi_gameap::Capability::Lifecycle)?;
         self.client
-            .lifecycle(Self::binding_id(binding), Lifecycle::Restart)
+            .lifecycle(
+                Self::binding_id(binding),
+                &binding.node_id,
+                Lifecycle::Restart,
+            )
             .await
-            .map(|_| ())
             .map_err(Self::map_error)
     }
     async fn status(&self, binding: &GameAPBinding) -> Result<ExecutionStatus, ApplicationError> {
@@ -1646,39 +1651,15 @@ impl ExecutionBackend for GameApExecutionBackend {
             )
             .await
             .map_err(Self::map_error)?;
-        let prefix = if path.is_empty() || path == "." {
-            String::new()
-        } else {
-            format!("{path}/")
-        };
-        if content.kind == "file" {
-            // A direct file lookup may include text in the provider response.
-            // Do not issue a second request or represent it as a directory.
-            return Ok(vec![FileListingEntry {
-                path: path.into(),
+        Ok(content
+            .into_entries()
+            .map(|entry| FileListingEntry {
+                path: entry.path,
                 classification: FileClassification::Unknown,
-                size: content
-                    .content
-                    .as_ref()
-                    .map_or(0, |value| value.len() as u64),
-                is_directory: false,
-            }]);
-        }
-        content
-            .items
-            .into_iter()
-            .map(|entry| {
-                let entry_path = format!("{prefix}{}", entry.name);
-                kitsunebi_gameap::validate_relative_path(&entry_path)
-                    .map_err(|_| ApplicationError::Conflict("invalid provider file path"))?;
-                Ok(FileListingEntry {
-                    path: entry_path,
-                    classification: FileClassification::Unknown,
-                    size: entry.size,
-                    is_directory: entry.kind == "directory",
-                })
+                size: entry.size,
+                is_directory: entry.kind == "dir",
             })
-            .collect()
+            .collect())
     }
 
     async fn read_file(
@@ -1686,17 +1667,7 @@ impl ExecutionBackend for GameApExecutionBackend {
         binding: &GameAPBinding,
         path: &str,
     ) -> Result<Vec<u8>, ApplicationError> {
-        // The public content endpoint is text-oriented. Binary mutations use
-        // the official download operation instead; trying the text endpoint
-        // first preserves the cheaper path for ordinary configuration files.
-        let bytes = match self.client.read_file(Self::binding_id(binding), path).await {
-            Ok(value) => value.into_bytes(),
-            Err(_) => self
-                .client
-                .download_file(Self::binding_id(binding), path)
-                .await
-                .map_err(Self::map_error)?,
-        };
+        let bytes = self.download(binding, path).await?;
         self.remember_snapshot(binding, path, &bytes);
         Ok(bytes)
     }
@@ -1973,19 +1944,14 @@ impl ExecutionBackend for GameApExecutionBackend {
     async fn command(
         &self,
         binding: &GameAPBinding,
-        masked_command: &str,
+        command: &str,
     ) -> Result<(), ApplicationError> {
         let mut socket = self
             .client
             .connect_console(&self.websocket, Self::binding_id(binding))
             .await
             .map_err(Self::map_error)?;
-        // GameAP's public WS protocol accepts a command message; the socket is
-        // closed immediately after the one-shot application command.
-        socket
-            .send_command(masked_command.to_owned())
-            .await
-            .map_err(Self::map_error)
+        socket.send_command(command).await.map_err(Self::map_error)
     }
     async fn open_console(
         &self,
@@ -2001,13 +1967,14 @@ impl ExecutionBackend for GameApExecutionBackend {
 }
 
 struct GameApExecutionConsole {
-    socket: Box<dyn ConsoleSocket>,
+    socket: AttachedConsole,
 }
 
 #[cfg(test)]
 fn gameap_api_error(error: GameApError) -> ApiError {
     match error {
         GameApError::InvalidPath => ApiError::InvalidRequest("invalid file path"),
+        GameApError::InvalidConsoleInput => ApiError::InvalidRequest("invalid console command"),
         GameApError::TransferTooLarge => ApiError::PayloadTooLarge,
         GameApError::Http { kind, .. } => match kind {
             kitsunebi_gameap::HttpErrorKind::Unauthorized => ApiError::Unauthorized,
@@ -2020,29 +1987,24 @@ fn gameap_api_error(error: GameApError) -> ApiError {
             _ => ApiError::Backend,
         },
         GameApError::Unsupported(_) => ApiError::Unsupported,
-        GameApError::Transport(_) | GameApError::Decode(_) | GameApError::Cancelled => {
-            ApiError::Backend
-        }
+        GameApError::Transport(_)
+        | GameApError::Decode(_)
+        | GameApError::TaskFailed
+        | GameApError::Cancelled => ApiError::Backend,
     }
 }
 #[async_trait]
 impl application::ExecutionConsole for GameApExecutionConsole {
     async fn send(&mut self, command: &str) -> Result<(), ApplicationError> {
         self.socket
-            .send_command(command.to_owned())
+            .send_command(command)
             .await
             .map_err(GameApExecutionBackend::map_error)
     }
     async fn receive(&mut self) -> Result<Option<Vec<u8>>, ApplicationError> {
         self.socket
-            .next()
+            .receive()
             .await
-            .map(|message| {
-                message.map(|message| match console_message(message) {
-                    ConsoleFrame::Text(text) => text.into_bytes(),
-                    ConsoleFrame::Binary(bytes) => bytes,
-                })
-            })
             .map_err(GameApExecutionBackend::map_error)
     }
     async fn close(&mut self) -> Result<(), ApplicationError> {
@@ -6526,11 +6488,11 @@ impl RollbackStepPort for ControllerStepPort {
                 }
                 // The source must still be absent and the destination must
                 // still contain the moved digest before restoring either side.
-                if !self
+                if self
                     .execution
-                    .files(binding, &inverse.path)
+                    .observe_file_optional(binding, &inverse.path)
                     .await?
-                    .is_empty()
+                    .is_some()
                 {
                     return Err(ApplicationError::RollbackConflict(
                         "file move source changed before rollback".into(),
@@ -6705,7 +6667,11 @@ impl RollbackStepPort for ControllerStepPort {
                                 ),
                             )?;
                             if !inverse.prior_exists
-                                || !self.execution.files(binding, from).await?.is_empty()
+                                || self
+                                    .execution
+                                    .observe_file_optional(binding, from)
+                                    .await?
+                                    .is_some()
                             {
                                 return Err(ApplicationError::RollbackConflict(
                                     "file batch move source changed before rollback".into(),
@@ -8168,9 +8134,6 @@ impl ConsoleSession for GameApConsoleSession {
             .await;
     }
 }
-fn console_message(message: ConsoleMessage) -> ConsoleFrame {
-    ConsoleFrame::Text(serde_json::to_string(&message.payload).unwrap_or_else(|_| "{}".into()))
-}
 
 pub struct MysqlOperationStream {
     storage: MySqlStorage,
@@ -8274,16 +8237,12 @@ struct GameApHealthObservation {
     runtime_unknown: usize,
 }
 
-fn gameap_component_status(
-    observations: usize,
-    failures: usize,
-    bindings_query_failed: bool,
-) -> &'static str {
-    if bindings_query_failed || observations == 0 {
+fn gameap_component_status(bindings: usize, successes: usize, failures: usize) -> &'static str {
+    if successes == 0 && failures == 0 {
         "unknown"
-    } else if failures == 0 {
+    } else if successes == bindings {
         "ready"
-    } else if failures == observations {
+    } else if failures == bindings {
         "unavailable"
     } else {
         "degraded"
@@ -8310,7 +8269,7 @@ fn gameap_health_payload(observation: GameApHealthObservation) -> Value {
         "unavailable"
     } else if observation.binding_count == 0
         || observation.panel_failures > 0
-        || observation.daemon_failures > 0
+        || observation.daemon_successes != observation.binding_count
     {
         "degraded"
     } else {
@@ -8325,8 +8284,8 @@ fn gameap_health_payload(observation: GameApHealthObservation) -> Value {
         "panel": {
             "status": gameap_component_status(
                 observation.binding_count,
+                observation.panel_successes,
                 observation.panel_failures,
-                observation.bindings_query_failed,
             ),
             "observed": observation.panel_successes,
             "failures": observation.panel_failures,
@@ -8334,8 +8293,8 @@ fn gameap_health_payload(observation: GameApHealthObservation) -> Value {
         "daemon": {
             "status": gameap_component_status(
                 observation.binding_count,
+                observation.daemon_successes,
                 observation.daemon_failures,
-                observation.bindings_query_failed,
             ),
             "observed": observation.daemon_successes,
             "failures": observation.daemon_failures,
@@ -10121,16 +10080,13 @@ impl MysqlManagement {
                     observation.runtime_unknown += 1;
                 }
             }
-            if self
-                .execution
-                .client
-                .node_status(&binding.node_id)
-                .await
-                .is_ok()
-            {
-                observation.daemon_successes += 1;
-            } else {
-                observation.daemon_failures += 1;
+            match self.execution.client.node_status(&binding.node_id).await {
+                Ok(_) => observation.daemon_successes += 1,
+                // GameAP can deny the node probe to a PAT even when the daemon is running.
+                Err(GameApError::Http {
+                    status: 401 | 403, ..
+                }) => {}
+                Err(_) => observation.daemon_failures += 1,
             }
         }
         gameap_health_payload(observation)
@@ -10617,6 +10573,19 @@ mod tests {
         assert_eq!(degraded["panel"]["status"], "degraded");
         assert_eq!(degraded["daemon"]["status"], "ready");
         assert_eq!(degraded["runtime"]["status"], "unknown");
+
+        let denied = gameap_health_payload(GameApHealthObservation {
+            binding_count: 1,
+            panel_successes: 1,
+            runtime_running: 1,
+            ..Default::default()
+        });
+        assert_eq!(denied["status"], "degraded");
+        assert_eq!(denied["daemon"]["status"], "unknown");
+        assert_eq!(denied["daemon"]["failures"], 0);
+        assert_eq!(denied["runtime"]["status"], "running");
+        assert_eq!(gameap_component_status(2, 1, 0), "degraded");
+        assert_eq!(gameap_component_status(2, 0, 2), "unavailable");
 
         let no_bindings = gameap_health_payload(GameApHealthObservation::default());
         assert_eq!(no_bindings["status"], "degraded");

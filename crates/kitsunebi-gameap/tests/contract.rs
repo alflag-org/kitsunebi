@@ -121,7 +121,9 @@ fn client(mock: MockHttp) -> Client<MockHttp> {
 async fn server_lifecycle_uses_official_operations() {
     let mock = MockHttp::new([
         response(r#"{"message":"created","result":{"taskId":7,"serverId":6}}"#),
-        response(r#"{"task_id":8}"#),
+        response(r#"{"id":6,"ds_id":1}"#),
+        response(r#"{"gdaemonTaskId":8}"#),
+        daemon_task("gsrest", "success"),
         response(r#"{"processActive":true}"#),
         response(Vec::<u8>::new()),
     ]);
@@ -146,32 +148,192 @@ async fn server_lifecycle_uses_official_operations() {
         .expect("create");
     assert_eq!(created.result.server_id, 6);
     client
-        .lifecycle("6", Lifecycle::Restart)
+        .lifecycle("6", "1", Lifecycle::Restart)
         .await
         .expect("restart");
-    assert!(client.status("6").await.expect("status").process_active);
+
     client.delete_execution("6").await.expect("delete");
     let requests = mock.requests();
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/api/servers");
-    assert_eq!(requests[1].path, "/api/servers/6/restart");
-    assert!(requests[1].body.is_empty());
-    assert_eq!(requests[2].path, "/api/servers/6/status");
+    assert_eq!(requests[1].path, "/api/servers/6");
+    assert_eq!(requests[2].path, "/api/servers/6/restart");
     assert!(requests[2].body.is_empty());
-    assert_eq!(requests[3].method, "DELETE");
-    assert_eq!(requests[3].path, "/api/servers/6");
+    assert_eq!(requests[3].path, "/api/gdaemon_tasks/8");
+    assert_eq!(requests[4].path, "/api/servers/6/status");
+    assert_eq!(requests[5].method, "DELETE");
+    assert_eq!(requests[5].path, "/api/servers/6");
+}
+
+fn daemon_task(task: &str, status: &str) -> Result<HttpResponse, TransportError> {
+    response(
+        json!({"id":8,"server_id":6,"dedicated_server_id":1,"task":task,"status":status})
+            .to_string(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifecycle_waits_for_task_then_status_and_never_reissues_a_command() {
+    for (action, task, expected) in [
+        (Lifecycle::Start, "gsstart", true),
+        (Lifecycle::Stop, "gsstop", false),
+        (Lifecycle::Restart, "gsrest", true),
+    ] {
+        let mock = MockHttp::new([
+            response(r#"{"id":6,"ds_id":1}"#),
+            response(r#"{"gdaemonTaskId":8}"#),
+            daemon_task(task, "waiting"),
+            daemon_task(task, "working"),
+            daemon_task(task, "success"),
+            response(json!({"processActive":!expected}).to_string()),
+            response(json!({"processActive":expected}).to_string()),
+        ]);
+        client(mock.clone())
+            .lifecycle("6", "1", action)
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 1);
+        assert_eq!(requests.len(), 7);
+        assert!(
+            requests[2..5]
+                .iter()
+                .all(|r| r.method == "GET" && r.path == "/api/gdaemon_tasks/8")
+        );
+        assert!(
+            requests[5..]
+                .iter()
+                .all(|r| r.path == "/api/servers/6/status")
+        );
+    }
 }
 
 #[tokio::test]
-async fn file_operations_use_file_manager_and_short_token_query() {
+async fn lifecycle_rejects_unrelated_and_failed_tasks_even_when_restarting() {
+    for task in [
+        daemon_task("gsrest", "error"),
+        daemon_task("gsrest", "canceled"),
+        daemon_task("gsrest", "unknown"),
+        daemon_task("gsstart", "success"),
+        response(
+            r#"{"id":9,"server_id":6,"dedicated_server_id":1,"task":"gsrest","status":"success"}"#,
+        ),
+        response(
+            r#"{"id":8,"server_id":7,"dedicated_server_id":1,"task":"gsrest","status":"success"}"#,
+        ),
+        response(
+            r#"{"id":8,"server_id":6,"dedicated_server_id":2,"task":"gsrest","status":"success"}"#,
+        ),
+        http_response(403, "denied"),
+    ] {
+        let mock = MockHttp::new([
+            response(r#"{"id":6,"ds_id":1}"#),
+            response(r#"{"gdaemonTaskId":8}"#),
+            task,
+        ]);
+        assert!(
+            client(mock.clone())
+                .lifecycle("6", "1", Lifecycle::Restart)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.requests().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_checks_the_binding_before_dispatch_and_requires_a_task_id() {
+    let mock = MockHttp::new([response(r#"{"id":6,"ds_id":2}"#)]);
+    assert!(
+        client(mock.clone())
+            .lifecycle("6", "1", Lifecycle::Start)
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.requests().len(), 1);
+    for invalid in [r#"{}"#, r#"{"gdaemonTaskId":0}"#] {
+        let mock = MockHttp::new([response(r#"{"id":6,"ds_id":1}"#), response(invalid)]);
+        assert!(
+            client(mock.clone())
+                .lifecycle("6", "1", Lifecycle::Restart)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.requests().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifecycle_times_out_on_a_stuck_task_or_stale_status() {
+    for stuck in [true, false] {
+        let mut responses = vec![
+            response(r#"{"id":6,"ds_id":1}"#),
+            response(r#"{"gdaemonTaskId":8}"#),
+        ];
+        if !stuck {
+            responses.push(daemon_task("gsstart", "success"));
+        }
+        responses.extend((0..60).map(|_| {
+            if stuck {
+                daemon_task("gsstart", "working")
+            } else {
+                response(r#"{"processActive":false}"#)
+            }
+        }));
+        let mock = MockHttp::new(responses);
+        assert!(matches!(
+            client(mock.clone())
+                .lifecycle("6", "1", Lifecycle::Start)
+                .await,
+            Err(GameApError::Transport(TransportError::Timeout))
+        ));
+        assert_eq!(
+            mock.requests()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+    }
+}
+
+fn directory_listing(paths: &[&str]) -> Result<HttpResponse, TransportError> {
+    let files = paths
+        .iter()
+        .map(|path| {
+            json!({
+                "path": path,
+                "basename": path.rsplit('/').next().unwrap(),
+                "type": "file",
+                "size": 5,
+                "timestamp": 1797711879,
+            })
+        })
+        .collect::<Vec<_>>();
+    response(
+        json!({
+            "result": {"status": "success", "message": null},
+            "directories": [],
+            "files": files,
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn file_operations_use_directory_metadata_and_authenticated_downloads() {
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
+        directory_listing(&["config/server.properties"]),
+        response("hello"),
         response(r#"{"status":"ok"}"#),
         response(r#"{"status":"ok"}"#),
-        response(r#"{"token":"glst_file_token","expires_in":10}"#),
-        response(b"payload".to_vec()),
+        response(vec![0xff, 0x00]),
     ]);
     let client = client(mock.clone());
+    let listing = client.list_files("6", "config").await.expect("list");
+    assert_eq!(listing.files.len(), 1);
+    assert_eq!(listing.files[0].path, "config/server.properties");
+    assert_eq!(listing.files[0].size, 5);
     assert_eq!(
         client
             .read_file("6", "config/server.properties")
@@ -192,24 +354,107 @@ async fn file_operations_use_file_manager_and_short_token_query() {
             .download_file("6", "config/server.properties")
             .await
             .expect("download"),
-        b"payload"
+        [0xff, 0x00]
     );
     let requests = mock.requests();
-    assert_eq!(
-        requests[0].path,
-        "/api/file-manager/6/content?path=config%2Fserver.properties"
+    assert_eq!(requests[0].path, "/api/file-manager/6/content?path=config");
+    assert_eq!(requests[2].path, "/api/file-manager/6/update-file");
+    assert_eq!(requests[3].path, "/api/file-manager/6/rename");
+    for request in [&requests[1], &requests[4]] {
+        assert_eq!(request.method, "GET");
+        assert!(request.body.is_empty());
+        assert_eq!(
+            request.path,
+            "/api/file-manager/6/download?disk=server&path=config%2Fserver.properties"
+        );
+        assert_eq!(request.authorization, "Bearer pat_secret");
+        assert!(!format!("{request:?}").contains("pat_secret"));
+    }
+}
+
+#[tokio::test]
+async fn file_listings_reject_invalid_or_out_of_scope_metadata() {
+    let mock = MockHttp::new([
+        directory_listing(&["config/../secret"]),
+        directory_listing(&["other/file"]),
+        directory_listing(&["config/nested/file"]),
+        response(
+            r#"{"result":{"status":"error","message":"sensitive"},"directories":[],"files":[]}"#,
+        ),
+        response(
+            r#"{"result":{"status":"success"},"directories":[{"type":"file","path":"config/a","basename":"a"}],"files":[]}"#,
+        ),
+    ]);
+    let client = client(mock.clone());
+    for _ in 0..5 {
+        let error = client.list_files("6", "config").await.unwrap_err();
+        assert!(matches!(
+            error,
+            GameApError::Decode(_) | GameApError::InvalidPath
+        ));
+        assert!(!format!("{error:?}").contains("sensitive"));
+    }
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|request| request.path.ends_with("/content?path=config"))
     );
-    assert_eq!(requests[0].method, "GET");
-    assert!(requests[0].body.is_empty());
-    assert_eq!(requests[1].path, "/api/file-manager/6/update-file");
-    assert_eq!(requests[2].path, "/api/file-manager/6/rename");
-    assert_eq!(requests[3].path, "/api/auth/short-lived-token");
-    assert!(requests[3].body.is_empty());
+}
+
+#[tokio::test]
+async fn file_reads_validate_paths_size_and_utf8_without_retrying() {
+    let mock = MockHttp::new([
+        response(vec![0xff]),
+        response("large"),
+        http_response(403, ""),
+    ]);
+    let client = client(mock.clone()).with_config(kitsunebi_gameap::ClientConfig {
+        max_download_bytes: 4,
+        ..Default::default()
+    });
     assert_eq!(
-        requests[4].path,
-        "/api/file-manager/6/download?path=config%2Fserver.properties&token=glst_file_token"
+        client.download_file("6", "../a").await,
+        Err(GameApError::InvalidPath)
     );
-    assert!(requests[4].authorization.is_empty());
+    assert_eq!(
+        client.file_metadata("6", "/a").await,
+        Err(GameApError::InvalidPath)
+    );
+    assert!(matches!(
+        client.read_file("6", "a").await,
+        Err(GameApError::Decode(_))
+    ));
+    assert_eq!(
+        client.read_file("6", "a").await,
+        Err(GameApError::TransferTooLarge)
+    );
+    assert!(matches!(
+        client.read_file("6", "a").await,
+        Err(GameApError::Http { status: 403, .. })
+    ));
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn directory_and_absent_file_observations_never_download_other_entries() {
+    let mock = MockHttp::new([
+        response(
+            r#"{"result":{"status":"success"},"directories":[{"path":"config","basename":"config","timestamp":1797711879,"type":"dir"}],"files":[]}"#,
+        ),
+        directory_listing(&["config/other"]),
+    ]);
+    let client = client(mock.clone());
+    let directory = client.file_metadata("6", "config").await.unwrap();
+    assert!(directory.is_directory);
+    assert_eq!(directory.hash, None);
+    assert_eq!(directory.modified.as_deref(), Some("1797711879"));
+    assert!(matches!(
+        client.observe_file("6", "config/missing").await,
+        Err(GameApError::Http { status: 404, .. })
+    ));
+    let requests = mock.requests();
+    assert_eq!(requests[0].path, "/api/file-manager/6/content");
+    assert_eq!(requests[1].path, "/api/file-manager/6/content?path=config");
 }
 
 #[tokio::test]
@@ -249,14 +494,12 @@ async fn quarantine_labels_are_mapped_to_the_public_file_rename_kind() {
 #[tokio::test]
 async fn checked_move_uses_digest_cas_and_post_move_observations() {
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source","expires_in":10}"#),
+        directory_listing(&["config/server.properties"]),
         response(b"hello".to_vec()),
         http_response(404, r#"{"error":"file not found"}"#),
         response(r#"{"status":"renamed"}"#),
-        http_response(404, r#"{"error":"file not found"}"#),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_destination","expires_in":10}"#),
+        directory_listing(&[]),
+        directory_listing(&[".kitsunebi-quarantine/abc"]),
         response(b"hello".to_vec()),
     ]);
     let client = client(mock.clone());
@@ -283,7 +526,7 @@ async fn checked_move_uses_digest_cas_and_post_move_observations() {
         Some(digest.as_str())
     );
     let requests = mock.requests();
-    let rename: serde_json::Value = serde_json::from_slice(&requests[4].body).expect("rename JSON");
+    let rename: serde_json::Value = serde_json::from_slice(&requests[3].body).expect("rename JSON");
     assert_eq!(rename["type"], "file");
     assert_eq!(rename["oldName"], "config/server.properties");
     assert_eq!(rename["newName"], destination);
@@ -294,17 +537,14 @@ async fn quarantine_file_moves_to_the_controller_owned_path_and_verifies_it() {
     let path = "config/server.properties";
     let quarantine = Client::<MockHttp>::quarantine_path(path).expect("quarantine path");
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source_initial","expires_in":10}"#),
+        directory_listing(&[path]),
         response(b"hello".to_vec()),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source_cas","expires_in":10}"#),
+        directory_listing(&[path]),
         response(b"hello".to_vec()),
         http_response(404, r#"{"error":"file not found"}"#),
         response(r#"{"status":"renamed"}"#),
-        http_response(404, r#"{"error":"file not found"}"#),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_destination","expires_in":10}"#),
+        directory_listing(&[]),
+        directory_listing(&[&quarantine]),
         response(b"hello".to_vec()),
     ]);
     let client = client(mock.clone());
@@ -317,7 +557,7 @@ async fn quarantine_file_moves_to_the_controller_owned_path_and_verifies_it() {
         Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
     );
     let requests = mock.requests();
-    let rename: serde_json::Value = serde_json::from_slice(&requests[7].body).expect("rename JSON");
+    let rename: serde_json::Value = serde_json::from_slice(&requests[5].body).expect("rename JSON");
     assert_eq!(rename["type"], "file");
     assert_eq!(rename["newName"], quarantine);
 }
@@ -336,14 +576,12 @@ async fn quarantine_path_and_reverse_move_are_deterministic() {
     assert!(Client::<MockHttp>::quarantine_path("../escape").is_err());
 
     let mock = MockHttp::new([
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_source","expires_in":10}"#),
+        directory_listing(&[&quarantine]),
         response(b"hello".to_vec()),
         http_response(404, r#"{"error":"file not found"}"#),
         response(r#"{"status":"renamed"}"#),
-        http_response(404, r#"{"error":"file not found"}"#),
-        response(r#"{"type":"file","content":"hello"}"#),
-        response(r#"{"token":"glst_destination","expires_in":10}"#),
+        directory_listing(&[]),
+        directory_listing(&[path]),
         response(b"hello".to_vec()),
     ]);
     let client = client(mock);
@@ -586,19 +824,21 @@ async fn errors_are_mapped_without_secret_body() {
 #[derive(Clone, Default)]
 struct MockWs {
     calls: Arc<Mutex<Vec<(String, String)>>>,
+    sent: Arc<Mutex<Vec<String>>>,
+    messages: VecDeque<ConsoleMessage>,
 }
 struct MockSocket {
     sent: Arc<Mutex<Vec<String>>>,
-    next: Option<ConsoleMessage>,
+    messages: VecDeque<ConsoleMessage>,
 }
 impl ConsoleSocket for MockSocket {
-    fn send_command(
+    fn send_message(
         &mut self,
-        command: String,
+        message: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), GameApError>> + Send + '_>> {
         let sent = self.sent.clone();
         Box::pin(async move {
-            sent.lock().expect("sent lock").push(command);
+            sent.lock().expect("sent lock").push(message);
             Ok(())
         })
     }
@@ -606,7 +846,7 @@ impl ConsoleSocket for MockSocket {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ConsoleMessage>, GameApError>> + Send + '_>>
     {
-        let next = self.next.take();
+        let next = self.messages.pop_front();
         Box::pin(async move { Ok(next) })
     }
 }
@@ -621,36 +861,116 @@ impl WebSocketTransport for MockWs {
             .lock()
             .expect("calls lock")
             .push((url, token.expose().into()));
-        Box::pin(async {
-            Ok(Box::new(MockSocket {
-                sent: Arc::new(Mutex::new(Vec::new())),
-                next: Some(ConsoleMessage {
-                    kind: "console.output".into(),
-                    payload: json!({"chunk":"ok"}),
-                    ts: None,
-                }),
-            }) as Box<dyn ConsoleSocket>)
-        })
+        let socket = MockSocket {
+            sent: self.sent.clone(),
+            messages: self.messages.clone(),
+        };
+        Box::pin(async move { Ok(Box::new(socket) as Box<dyn ConsoleSocket>) })
     }
+}
+
+fn attach_frame(kind: &str, payload: serde_json::Value) -> ConsoleMessage {
+    ConsoleMessage {
+        kind: kind.into(),
+        payload,
+        ts: None,
+    }
+}
+
+fn console_client() -> Client<MockHttp> {
+    client(MockHttp::new([response(
+        r#"{"token":"glst_console","expires_in":10}"#,
+    )]))
 }
 
 #[tokio::test]
 async fn console_uses_server_side_short_token_and_bidirectional_socket() {
-    let http = MockHttp::new([response(r#"{"token":"glst_console","expires_in":10}"#)]);
-    let client = client(http);
-    let ws = MockWs::default();
-    let mut socket = client.connect_console(&ws, "6").await.expect("console");
-    socket.send_command("list".into()).await.expect("command");
+    let ws = MockWs {
+        messages: VecDeque::from([
+            attach_frame("attach.started", json!({"session_id":"abc","server_id":6})),
+            attach_frame(
+                "attach.output",
+                json!({"session_id":"abc","data":"44GT44KT44Gr44Gh44GvCg=="}),
+            ),
+            attach_frame("attach.closed", json!({"session_id":"abc","exit_code":0})),
+        ]),
+        ..Default::default()
+    };
+    let mut socket = console_client()
+        .connect_console(&ws, "6")
+        .await
+        .expect("console");
+    for invalid in ["", " ", "list\nstop", "list\rstop", "\x03", "\x1b[A"] {
+        assert_eq!(
+            socket.send_command(invalid).await,
+            Err(GameApError::InvalidConsoleInput)
+        );
+    }
     assert_eq!(
-        socket.next().await.expect("stream").expect("message").kind,
-        "console.output"
+        socket.send_command(&"x".repeat(8192)).await,
+        Err(GameApError::TransferTooLarge)
     );
+    socket.send_command("list").await.expect("command");
+    assert_eq!(
+        *ws.sent.lock().unwrap(),
+        [json!({"type":"attach.input","payload":{"data":"bGlzdAo="}}).to_string()]
+    );
+    assert_eq!(
+        socket.receive().await.unwrap().unwrap(),
+        "こんにちは\n".as_bytes()
+    );
+    assert_eq!(socket.receive().await.unwrap(), None);
     let calls = ws.calls.lock().expect("calls lock");
     assert_eq!(
         calls[0].0,
-        "wss://panel.example.test/api/ws/servers/6/console"
+        "wss://panel.example.test/api/ws/servers/6/attach"
     );
     assert_eq!(calls[0].1, "glst_console");
+}
+
+#[tokio::test]
+async fn console_requires_an_attachment_for_the_requested_server() {
+    for message in [
+        None,
+        Some(attach_frame("error", json!({"message":"failure"}))),
+        Some(attach_frame("attach.closed", json!({"session_id":"abc"}))),
+        Some(attach_frame(
+            "attach.started",
+            json!({"session_id":"","server_id":6}),
+        )),
+        Some(attach_frame(
+            "attach.started",
+            json!({"session_id":"abc","server_id":7}),
+        )),
+    ] {
+        let ws = MockWs {
+            messages: message.into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(console_client().connect_console(&ws, "6").await.is_err());
+        assert!(ws.sent.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn console_rejects_invalid_output_and_never_forwards_provider_errors() {
+    for message in [
+        attach_frame("error", json!({"message":"private provider details"})),
+        attach_frame("attach.output", json!({"session_id":"other","data":"eA=="})),
+        attach_frame("attach.output", json!({"session_id":"abc","data":"!"})),
+        attach_frame("attach.output", json!({"session_id":"abc"})),
+    ] {
+        let ws = MockWs {
+            messages: VecDeque::from([
+                attach_frame("attach.started", json!({"session_id":"abc","server_id":6})),
+                message,
+            ]),
+            ..Default::default()
+        };
+        let mut socket = console_client().connect_console(&ws, "6").await.unwrap();
+        let error = socket.receive().await.unwrap_err();
+        assert!(!error.to_string().contains("private provider details"));
+    }
 }
 
 #[tokio::test]
@@ -702,7 +1022,7 @@ impl WebSocketTransport for FlakyWs {
             } else {
                 Ok(Box::new(MockSocket {
                     sent: Arc::new(Mutex::new(Vec::new())),
-                    next: None,
+                    messages: VecDeque::new(),
                 }) as Box<dyn ConsoleSocket>)
             }
         })

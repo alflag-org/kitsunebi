@@ -676,6 +676,7 @@ async fn console(
     let rate_window = state.security.dangerous_rate_window;
     Ok(upgrade
         .protocols([protocol])
+        .write_buffer_size(0)
         .max_write_buffer_size(CONSOLE_FRAME_LIMIT * 2)
         .max_message_size(CONSOLE_FRAME_LIMIT)
         .max_frame_size(CONSOLE_FRAME_LIMIT)

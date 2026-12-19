@@ -47,11 +47,23 @@ reconciliation before another change. Rollback is explicit.
 
 - [GameAP](../crates/kitsunebi-gameap/src/lib.rs) gates lifecycle changes on the
   supported version, [schema digest](../schemas/vendor/gameap/README.md) and
-  lifecycle attestation. Placement checks can also require the optional
+  lifecycle attestation. The [power client](../crates/kitsunebi-gameap/src/lifecycle.rs)
+  checks the server and node, submits once and waits up to 45 seconds in total
+  for the matching daemon task to succeed and the process state to agree.
+  The controller's personal access token (PAT) needs `server:list` and
+  `admin:gdaemon-task:read` alongside the requested power permissions.
+- The [lifecycle probe](../tests/contract/gameap/real.sh) uses a separate
+  administrator session (`GAMEAP_ADMIN_TOKEN`) for the node daemon check.
+  The controller reports daemon health as unknown when its PAT cannot inspect
+  the node. Placement checks can also require the optional
   [process-manager plugin](../integrations/gameap-plugin/src/lib.rs).
-- File listings use metadata. Secret, state and unclassified files expose
-  only metadata on read or download. SFTP scans record observations for an
-  active change session and its bound endpoint.
+- The console relay uses a short-lived token for the GameAP `/attach` socket
+  and checks the server and session identifiers. The browser decodes process
+  output as a continuous UTF-8 stream.
+- The file manager lists directory metadata through `/content` and reads
+  bytes through `/download` on the server disk using the controller's PAT.
+  Secret, state and unclassified files expose only metadata. SFTP scans record
+  observations for an active change session and its bound endpoint.
 - [Artifact discovery](../crates/kitsunebi-artifacts/src/lib.rs) returns
   candidates. The artifact store identifies downloaded bytes by SHA-256.
 - [Backup](../crates/kitsunebi-backup/src/lib.rs) creation and restoration

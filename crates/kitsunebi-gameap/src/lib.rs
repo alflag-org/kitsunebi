@@ -7,6 +7,8 @@
 //! for contract tests, while [`ReqwestTransport`] and [`GameApWebSocketTransport`] are the
 //! production transports.
 
+mod lifecycle;
+
 use std::net::IpAddr;
 use std::{
     fmt,
@@ -20,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 use futures_util::{SinkExt, Stream, StreamExt, stream};
 use reqwest::{Method, header, redirect::Policy};
@@ -160,8 +163,10 @@ pub enum GameApError {
         request_id: Option<String>,
     },
     InvalidPath,
+    InvalidConsoleInput,
     TransferTooLarge,
     Unsupported(Capability),
+    TaskFailed,
     Decode(String),
     Cancelled,
 }
@@ -171,11 +176,13 @@ impl fmt::Display for GameApError {
             Self::Http { status, kind, .. } => write!(f, "GameAP HTTP {status} ({kind:?})"),
             Self::Transport(error) => write!(f, "GameAP transport error: {error:?}"),
             Self::InvalidPath => f.write_str("invalid relative GameAP file path"),
+            Self::InvalidConsoleInput => f.write_str("expected one nonempty console command"),
             Self::TransferTooLarge => f.write_str("GameAP transfer exceeds configured limit"),
             Self::Unsupported(capability) => {
                 write!(f, "GameAP capability is unavailable: {capability:?}")
             }
             Self::Decode(error) => write!(f, "GameAP response decode failed: {error}"),
+            Self::TaskFailed => f.write_str("GameAP daemon task failed"),
             Self::Cancelled => f.write_str("GameAP operation cancelled"),
         }
     }
@@ -426,11 +433,6 @@ pub struct CreateExecutionResult {
     pub server_id: u64,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct TaskResponse {
-    #[serde(alias = "taskId")]
-    pub task_id: Option<u64>,
-}
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ServerStatusResponse {
     #[serde(rename = "processActive")]
     pub process_active: bool,
@@ -489,22 +491,24 @@ pub struct NodeVersion {
 }
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FileContentResponse {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub items: Vec<FileEntry>,
+    result: SuccessResponse,
+    pub directories: Vec<FileEntry>,
+    pub files: Vec<FileEntry>,
+}
+impl FileContentResponse {
+    pub fn into_entries(self) -> impl Iterator<Item = FileEntry> {
+        self.directories.into_iter().chain(self.files)
+    }
 }
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FileEntry {
-    pub name: String,
+    pub path: String,
+    pub basename: String,
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
     pub size: u64,
-    #[serde(default)]
-    pub modified: Option<String>,
+    pub timestamp: Option<i64>,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SuccessResponse {
@@ -584,9 +588,9 @@ pub struct ConsoleMessage {
     pub ts: Option<i64>,
 }
 pub trait ConsoleSocket: Send {
-    fn send_command(
+    fn send_message(
         &mut self,
-        command: String,
+        message: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), GameApError>> + Send + '_>>;
     fn next(
         &mut self,
@@ -597,6 +601,59 @@ pub trait WebSocketTransport: Send + Sync {
 }
 pub type WebSocketFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Box<dyn ConsoleSocket>, TransportError>> + Send + 'a>>;
+
+/// GameAP binds a single process attachment to each WebSocket. The panel
+/// detaches it on disconnect without stopping the underlying process.
+pub struct AttachedConsole {
+    socket: Box<dyn ConsoleSocket>,
+    session_id: String,
+}
+
+impl AttachedConsole {
+    pub async fn send_command(&mut self, command: &str) -> Result<(), GameApError> {
+        if command.trim().is_empty() || command.chars().any(char::is_control) {
+            return Err(GameApError::InvalidConsoleInput);
+        }
+        let data = BASE64_STANDARD.encode(format!("{command}\n"));
+        let message = serde_json::json!({
+            "type": "attach.input",
+            "payload": { "data": data }
+        })
+        .to_string();
+        // GameAP 4.4.2 limits the whole inbound WebSocket message, including the envelope.
+        if message.len() > 8192 {
+            return Err(GameApError::TransferTooLarge);
+        }
+        self.socket.send_message(message).await
+    }
+
+    pub async fn receive(&mut self) -> Result<Option<Vec<u8>>, GameApError> {
+        let Some(message) = self.socket.next().await? else {
+            return Ok(None);
+        };
+        if message.kind == "error" {
+            return Err(GameApError::Transport(TransportError::Unavailable));
+        }
+        if message.payload["session_id"].as_str() != Some(&self.session_id) {
+            return Err(GameApError::Decode(
+                "unexpected GameAP attach session".into(),
+            ));
+        }
+        match message.kind.as_str() {
+            "attach.closed" => Ok(None),
+            "attach.output" => {
+                let data = message.payload["data"]
+                    .as_str()
+                    .ok_or_else(|| GameApError::Decode("missing GameAP attach output".into()))?;
+                BASE64_STANDARD
+                    .decode(data)
+                    .map(Some)
+                    .map_err(|_| GameApError::Decode("invalid GameAP attach output".into()))
+            }
+            _ => Err(GameApError::Decode("unexpected GameAP attach event".into())),
+        }
+    }
+}
 
 /// A reqwest/rustls HTTP implementation. Redirects are rejected so a PAT cannot follow to an
 /// unexpected origin; all response bodies are bounded before being returned.
@@ -898,15 +955,13 @@ struct TungsteniteConsoleSocket {
     stream: TungsteniteStream,
 }
 impl ConsoleSocket for TungsteniteConsoleSocket {
-    fn send_command(
+    fn send_message(
         &mut self,
-        command: String,
+        message: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), GameApError>> + Send + '_>> {
         Box::pin(async move {
-            let payload =
-                serde_json::json!({ "type": "console.command", "payload": { "command": command } });
             self.stream
-                .send(Message::Text(payload.to_string().into()))
+                .send(Message::Text(message.into()))
                 .await
                 .map_err(|error| GameApError::Transport(TransportError::Other(error.to_string())))
         })
@@ -1071,30 +1126,6 @@ impl<T: HttpTransport> Client<T> {
             .await
             .map(|_| ())
     }
-    pub async fn lifecycle(
-        &self,
-        server: &str,
-        action: Lifecycle,
-    ) -> Result<TaskResponse, GameApError> {
-        if !self.capabilities.allows_mutation(Capability::Lifecycle) {
-            return Err(GameApError::Unsupported(Capability::Lifecycle));
-        }
-        let action = match action {
-            Lifecycle::Start => "start",
-            Lifecycle::Stop => "stop",
-            Lifecycle::Restart => "restart",
-        };
-        let bytes = self
-            .request(
-                "POST",
-                format!("/api/servers/{}/{action}", id_segment(server)?),
-                Vec::new(),
-                None,
-                &self.pat,
-            )
-            .await?;
-        serde_json::from_slice(&bytes).map_err(|error| GameApError::Decode(error.to_string()))
-    }
     pub async fn status(&self, server: &str) -> Result<ServerStatusResponse, GameApError> {
         self.empty_json_request(
             "GET",
@@ -1180,16 +1211,27 @@ impl<T: HttpTransport> Client<T> {
         server: &str,
         path: &str,
     ) -> Result<FileContentResponse, GameApError> {
-        self.file_json("GET", server, "/content", path, ()).await
+        let listing: FileContentResponse =
+            self.file_json("GET", server, "/content", path, ()).await?;
+        if listing.result.status.as_deref() != Some("success") {
+            return Err(GameApError::Decode(
+                "GameAP directory listing failed".into(),
+            ));
+        }
+        for (kind, entries) in [("dir", &listing.directories), ("file", &listing.files)] {
+            for entry in entries {
+                validate_relative_path(&entry.path)?;
+                let (parent, basename) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
+                if parent != path || basename != entry.basename || entry.kind != kind {
+                    return Err(GameApError::Decode("invalid GameAP directory entry".into()));
+                }
+            }
+        }
+        Ok(listing)
     }
     pub async fn read_file(&self, server: &str, path: &str) -> Result<String, GameApError> {
-        let result = self.list_files(server, path).await?;
-        if result.kind != "file" {
-            return Err(GameApError::Decode("GameAP path is not a file".into()));
-        }
-        result
-            .content
-            .ok_or_else(|| GameApError::Decode("GameAP file response omitted content".into()))
+        String::from_utf8(self.download_file(server, path).await?)
+            .map_err(|_| GameApError::Decode("GameAP file is not UTF-8".into()))
     }
     pub async fn write_file(
         &self,
@@ -1230,28 +1272,15 @@ impl<T: HttpTransport> Client<T> {
         .await
     }
     pub async fn download_file(&self, server: &str, path: &str) -> Result<Vec<u8>, GameApError> {
-        let server = id_segment(server)?;
-        let encoded = encoded_path(path)?;
-        let token = self.short_lived_token().await?;
-        let bytes = self
-            .request_with_limit(
-                "GET",
-                format!(
-                    "/api/file-manager/{}/download?path={encoded}&token={}",
-                    server,
-                    url::form_urlencoded::byte_serialize(token.secret().expose().as_bytes())
-                        .collect::<String>()
-                ),
-                Vec::new(),
-                None,
-                &Secret::new(""),
-                self.config.max_download_bytes,
-            )
-            .await?;
-        if bytes.len() as u64 > self.config.max_download_bytes {
-            return Err(GameApError::TransferTooLarge);
-        }
-        Ok(bytes)
+        self.request_with_limit(
+            "GET",
+            file_download_path(server, path)?,
+            Vec::new(),
+            None,
+            &self.pat,
+            self.config.max_download_bytes,
+        )
+        .await
     }
     pub async fn move_file(
         &self,
@@ -1468,23 +1497,28 @@ impl<T: HttpTransport> Client<T> {
         server: &str,
         path: &str,
     ) -> Result<FileMetadata, GameApError> {
-        let content = self.list_files(server, path).await?;
-        if content.kind == "directory" {
-            return Ok(FileMetadata {
-                path: path.into(),
-                size: 0,
-                modified: None,
-                is_directory: true,
-                hash: None,
-            });
-        }
-        let bytes = self.download_file(server, path).await?;
+        validate_relative_path(path)?;
+        // GameAP's content endpoint only lists directories.
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let entry = self
+            .list_files(server, parent)
+            .await?
+            .into_entries()
+            .find(|entry| entry.path == path)
+            .ok_or_else(|| http_error(404, Vec::new(), None))?;
+        let is_directory = entry.kind == "dir";
+        let (size, hash) = if is_directory {
+            (0, None)
+        } else {
+            let bytes = self.download_file(server, path).await?;
+            (bytes.len() as u64, Some(sha256_hex(&bytes)))
+        };
         Ok(FileMetadata {
-            path: path.into(),
-            size: bytes.len() as u64,
-            modified: None,
-            is_directory: false,
-            hash: Some(sha256_hex(&bytes)),
+            path: entry.path,
+            size,
+            modified: entry.timestamp.map(|timestamp| timestamp.to_string()),
+            is_directory,
+            hash,
         })
     }
     async fn observe_file_optional(
@@ -1510,10 +1544,30 @@ impl<T: HttpTransport> Client<T> {
         &self,
         ws: &W,
         server: &str,
-    ) -> Result<Box<dyn ConsoleSocket>, GameApError> {
-        id_segment(server)?;
+    ) -> Result<AttachedConsole, GameApError> {
+        let server_id = server
+            .parse::<u64>()
+            .map_err(|_| GameApError::InvalidPath)?;
         let token = self.short_lived_token().await?;
-        self.connect_ws(ws, server, "console", token).await
+        let mut socket = self.connect_ws(ws, server, "attach", token).await?;
+        // The upgrade alone does not mean the daemon has attached to the process.
+        let started = tokio::time::timeout(self.config.timeout, socket.next())
+            .await
+            .map_err(|_| GameApError::Transport(TransportError::Timeout))??
+            .ok_or(GameApError::Transport(TransportError::Unavailable))?;
+        if started.kind != "attach.started"
+            || started.payload["server_id"].as_u64() != Some(server_id)
+        {
+            return Err(GameApError::Transport(TransportError::Unavailable));
+        }
+        let session_id = started.payload["session_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| GameApError::Decode("missing GameAP attach session".into()))?;
+        Ok(AttachedConsole {
+            socket,
+            session_id: session_id.to_owned(),
+        })
     }
     pub async fn connect_metrics<W: WebSocketTransport>(
         &self,
@@ -1728,19 +1782,10 @@ impl Client<ReqwestTransport> {
         server: &str,
         path: &str,
     ) -> Result<ByteStream, GameApError> {
-        let server = id_segment(server)?;
-        let encoded = encoded_path(path)?;
-        let token = self.short_lived_token().await?;
         let request = HttpRequest {
             method: "GET".into(),
-            path: format!(
-                "/api/file-manager/{}/download?path={}&token={}",
-                server,
-                encoded,
-                url::form_urlencoded::byte_serialize(token.secret().expose().as_bytes())
-                    .collect::<String>()
-            ),
-            authorization: String::new(),
+            path: file_download_path(server, path)?,
+            authorization: format!("Bearer {}", self.pat.expose()),
             content_type: None,
             body: Vec::new(),
         };
@@ -1756,31 +1801,10 @@ impl Client<ReqwestTransport> {
         path: &str,
         writer: &mut W,
     ) -> Result<String, GameApError> {
-        let server = id_segment(server)?;
-        let encoded = encoded_path(path)?;
-        let token = self.short_lived_token().await?;
-        let request = HttpRequest {
-            method: "GET".into(),
-            path: format!(
-                "/api/file-manager/{}/download?path={}&token={}",
-                server,
-                encoded,
-                url::form_urlencoded::byte_serialize(token.secret().expose().as_bytes())
-                    .collect::<String>()
-            ),
-            authorization: String::new(),
-            content_type: None,
-            body: Vec::new(),
-        };
-        let mut stream = self.transport.download_stream(request).await?;
-        let mut total = 0_u64;
+        let mut stream = self.download_file_stream(server, path).await?;
         let mut hasher = Sha256::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            total = total.saturating_add(chunk.len() as u64);
-            if total > self.config.max_download_bytes {
-                return Err(GameApError::TransferTooLarge);
-            }
             hasher.update(&chunk);
             writer.write_all(&chunk).await.map_err(|error| {
                 GameApError::Transport(TransportError::Other(error.to_string()))
@@ -2008,6 +2032,13 @@ pub fn validate_relative_path(value: &str) -> Result<(), GameApError> {
     } else {
         Ok(())
     }
+}
+fn file_download_path(server: &str, path: &str) -> Result<String, GameApError> {
+    Ok(format!(
+        "/api/file-manager/{}/download?disk=server&path={}",
+        id_segment(server)?,
+        encoded_path(path)?
+    ))
 }
 fn encoded_path(value: &str) -> Result<String, GameApError> {
     validate_relative_path(value)?;

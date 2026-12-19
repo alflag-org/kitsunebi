@@ -2,9 +2,12 @@
 //! Application layer: stable ports and orchestration for MCPlayNetwork.
 //! Provider SDK, HTTP, DNS, SQL, and secret transport types stay behind these
 //! ports; the application owns only opaque execution and edge bindings.
+mod lease;
+
 use async_trait::async_trait;
 use domain::*;
 pub use kitsunebi_domain as domain;
+use lease::{LEASE_SECONDS, LeaseRenewal};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -3166,7 +3169,7 @@ impl<R: DomainRepository, O: OperationStore, V: DurableStepPort, B: RollbackStep
         let steps = self.resolved_steps(plan, service, session_id).await?;
         let lease = self
             .operations
-            .acquire_lease(operation_id, holder, now, 60)
+            .acquire_lease(operation_id, holder, now, LEASE_SECONDS)
             .await?;
         for (sequence, step) in steps.iter().enumerate() {
             let sequence = u32::try_from(sequence)
@@ -3266,7 +3269,7 @@ impl<R: DomainRepository, O: OperationStore, V: DurableStepPort, B: RollbackStep
         }
         let lease = self
             .operations
-            .acquire_lease(operation_id, holder, now, 60)
+            .acquire_lease(operation_id, holder, now, LEASE_SECONDS)
             .await?;
         let result = self.operations.finish_accepted(&lease, session_id).await;
         match result {
@@ -3314,10 +3317,11 @@ impl<R: DomainRepository, O: OperationStore, V: DurableStepPort, B: RollbackStep
         if plan.plan_hash != plan.compute_hash() {
             return Err(ApplicationError::StalePlan);
         }
-        let lease = self
+        let mut lease = self
             .operations
-            .acquire_lease(operation_id, holder, now, 60)
+            .acquire_lease(operation_id, holder, now, LEASE_SECONDS)
             .await?;
+        let mut renewal = LeaseRenewal::new(&self.operations);
         let steps = match self.resolved_steps(plan, service, session_id).await {
             Ok(steps) => steps,
             Err(error) => return Err(self.fail_verification(&lease, error, vec![]).await),
@@ -3365,7 +3369,8 @@ impl<R: DomainRepository, O: OperationStore, V: DurableStepPort, B: RollbackStep
                     )
                     .await);
             }
-            match self.rollback.rollback(step, prior_evidence.as_ref()).await {
+            let compensation = self.rollback.rollback(step, prior_evidence.as_ref());
+            match renewal.run(&mut lease, compensation).await {
                 Ok(observed) if observed.completed => {
                     partial.push(format!("sequence={sequence}:{}", observed.state_hash));
                     let recorded = self
@@ -3656,11 +3661,6 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
         Ok(())
     }
 
-    async fn renew(&self, lease: &mut OperationLease) -> Result<(), ApplicationError> {
-        *lease = self.operations.renew_lease(lease, 60).await?;
-        Ok(())
-    }
-
     async fn fail_and_release(
         &self,
         lease: &OperationLease,
@@ -3744,8 +3744,9 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
         let audit_scope = audit_scope.with_operation(operation.id);
         let mut lease = self
             .operations
-            .acquire_lease(operation.id, holder, now, 60)
+            .acquire_lease(operation.id, holder, now, LEASE_SECONDS)
             .await?;
+        let mut renewal = LeaseRenewal::new(&self.operations);
         if !plan.observed_state_hashes.is_empty()
             && plan.observed_state_hashes.len() != resolved_steps.len()
         {
@@ -3779,7 +3780,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                         .await);
                 }
             };
-            if let Err(error) = self.renew(&mut lease).await {
+            if let Err(error) = renewal.renew(&mut lease).await {
                 return Err(self.fail_and_release(&lease, error, vec![]).await);
             }
             let stored_evidence = persisted_evidence
@@ -3805,7 +3806,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                         .await);
                 }
             };
-            if let Err(error) = self.renew(&mut lease).await {
+            if let Err(error) = renewal.renew(&mut lease).await {
                 return Err(self.fail_and_release(&lease, error, vec![]).await);
             }
             if matches!(
@@ -3853,7 +3854,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                         .await);
                 }
                 let state_hash = observation.state_hash.clone();
-                if let Err(error) = self.renew(&mut lease).await {
+                if let Err(error) = renewal.renew(&mut lease).await {
                     return Err(self.fail_and_release(&lease, error, vec![]).await);
                 }
                 if let Err(error) = self
@@ -3881,7 +3882,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                         )
                         .await);
                 }
-                if let Err(error) = self.renew(&mut lease).await {
+                if let Err(error) = renewal.renew(&mut lease).await {
                     return Err(self.fail_and_release(&lease, error, vec![]).await);
                 }
                 continue;
@@ -3913,12 +3914,13 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                     )
                     .await);
             }
-            if let Err(error) = self.renew(&mut lease).await {
+            if let Err(error) = renewal.renew(&mut lease).await {
                 return Err(self.fail_and_release(&lease, error, vec![]).await);
             }
             let (result, step_execution_evidence) =
                 if matches!(operation_step, OperationStep::BackupRestore { .. }) {
-                    let invocation = match self.steps.apply_restore(operation_step).await {
+                    let restore = self.steps.apply_restore(operation_step);
+                    let invocation = match renewal.run(&mut lease, restore).await {
                         Ok(invocation) => invocation,
                         Err(error) => {
                             return Err(self
@@ -3953,7 +3955,8 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                         Some(StepExecutionEvidence::BackupRestore(invocation)),
                     )
                 } else if matches!(operation_step, OperationStep::BackupCreate { .. }) {
-                    let reference = match self.steps.apply_backup(operation_step).await {
+                    let backup = self.steps.apply_backup(operation_step);
+                    let reference = match renewal.run(&mut lease, backup).await {
                         Ok(reference) => reference,
                         Err(error) => {
                             return Err(self
@@ -4046,7 +4049,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                                 )
                                 .await);
                         }
-                        if let Err(error) = self.renew(&mut lease).await {
+                        if let Err(error) = renewal.renew(&mut lease).await {
                             return Err(self.fail_and_release(&lease, error, vec![]).await);
                         }
                         if let Err(error) = self
@@ -4076,7 +4079,8 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                         prepared
                     };
                     let prepared = prepared_owned.as_ref();
-                    let result = match self.steps.apply(operation_step, prepared).await {
+                    let apply = self.steps.apply(operation_step, prepared);
+                    let result = match renewal.run(&mut lease, apply).await {
                         Ok(result) => result,
                         Err(error) => {
                             return Err(self
@@ -4141,11 +4145,8 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                     }
                     (result.observation, evidence)
                 };
-            if let Err(error) = self.renew(&mut lease).await {
-                return Err(self.fail_and_release(&lease, error, vec![]).await);
-            }
             let result_state_hash = result.state_hash.clone();
-            if let Err(error) = self.renew(&mut lease).await {
+            if let Err(error) = renewal.renew(&mut lease).await {
                 return Err(self.fail_and_release(&lease, error, vec![]).await);
             }
             if let Err(error) = self
@@ -4171,7 +4172,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                     .await);
             }
         }
-        if let Err(error) = self.renew(&mut lease).await {
+        if let Err(error) = renewal.renew(&mut lease).await {
             return Err(self.fail_and_release(&lease, error, vec![]).await);
         }
         if let Err(error) = self
@@ -4195,7 +4196,7 @@ impl<O: OperationStore, S: DurableStepPort, C: AuditSink> DurableExecutor<O, S, 
                 .fail_and_release(&lease, error, vec![plan.plan_hash.clone()])
                 .await);
         }
-        if let Err(error) = self.renew(&mut lease).await {
+        if let Err(error) = renewal.renew(&mut lease).await {
             return Err(self.fail_and_release(&lease, error, vec![]).await);
         }
         self.operations
@@ -7534,6 +7535,7 @@ impl UnitOfWork for MemoryTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::{Duration, Instant, sleep};
     use uuid::Uuid;
     struct Allow;
     #[async_trait]
@@ -8721,6 +8723,7 @@ mod tests {
         releases: usize,
         attempts: usize,
         lease_owner: Option<String>,
+        lease_deadline: Option<Instant>,
     }
     #[async_trait]
     impl OperationStore for DurableMemory {
@@ -8748,6 +8751,7 @@ mod tests {
                 .map_err(|_| ApplicationError::Port("test lock poisoned".into()))?;
             state.attempts += 1;
             state.lease_owner = Some(holder.into());
+            state.lease_deadline = Some(Instant::now() + Duration::from_secs(ttl));
             Ok(OperationLease {
                 operation,
                 holder: holder.into(),
@@ -8820,6 +8824,14 @@ mod tests {
             lease: &OperationLease,
             ttl: u64,
         ) -> Result<OperationLease, ApplicationError> {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            if state.lease_owner.as_deref() != Some(&lease.holder)
+                || state.lease_deadline.is_none_or(|end| now >= end)
+            {
+                return Err(ApplicationError::Conflict("operation lease"));
+            }
+            state.lease_deadline = Some(now + Duration::from_secs(ttl));
             Ok(OperationLease {
                 expires_at: lease.expires_at.saturating_add(ttl),
                 ..lease.clone()
@@ -9026,7 +9038,9 @@ mod tests {
         }
     }
 
-    struct SequencedStep;
+    struct SequencedStep {
+        apply_duration: Duration,
+    }
     #[async_trait]
     impl DurableStepPort for SequencedStep {
         async fn observe(
@@ -9080,6 +9094,9 @@ mod tests {
             step: &OperationStep,
             _: Option<&StepExecutionEvidence>,
         ) -> Result<StepApplyResult, ApplicationError> {
+            if !self.apply_duration.is_zero() {
+                sleep(self.apply_duration).await;
+            }
             let state_hash = match step {
                 OperationStep::ExecutionRestart { binding } => binding.execution_unit_id.clone(),
                 _ => return Err(ApplicationError::Port("unexpected test step".into())),
@@ -9320,10 +9337,65 @@ mod tests {
         assert_eq!(state.releases, 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_covers_successive_short_compensations() {
+        let operations = DurableMemory::default();
+        let mut lease = operations
+            .acquire_lease(OperationId::new(), "worker", 1, LEASE_SECONDS)
+            .await
+            .unwrap();
+        let mut renewal = LeaseRenewal::new(&operations);
+        let initial = lease.clone();
+        for index in 0..7 {
+            renewal
+                .run(&mut lease, async {
+                    sleep(Duration::from_secs(10)).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            if index == 0 {
+                assert_eq!(lease, initial);
+            }
+        }
+        assert!(lease.expires_at > initial.expires_at);
+        operations.renew_lease(&lease, LEASE_SECONDS).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_loss_stops_the_provider_before_its_next_action() {
+        let operations = DurableMemory::default();
+        let mut lease = operations
+            .acquire_lease(OperationId::new(), "worker", 1, LEASE_SECONDS)
+            .await
+            .unwrap();
+        let mut actions = Vec::new();
+        let result = LeaseRenewal::new(&operations)
+            .run(&mut lease, async {
+                actions.push("start");
+                operations.state.lock().unwrap().lease_owner = Some("other".into());
+                sleep(Duration::from_secs(LEASE_SECONDS)).await;
+                actions.push("stop");
+                Ok(())
+            })
+            .await;
+        assert_eq!(result, Err(ApplicationError::Conflict("operation lease")));
+        assert_eq!(actions, ["start"]);
+    }
+
     #[tokio::test]
     async fn durable_executor_matches_observed_hashes_to_step_sequence() {
+        run_execution_sequence(Duration::ZERO).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn durable_executor_renews_during_a_step_longer_than_the_lease() {
+        run_execution_sequence(Duration::from_secs(LEASE_SECONDS + 5)).await;
+    }
+
+    async fn run_execution_sequence(apply_duration: Duration) {
         let operations = DurableMemory::default();
-        let steps = SequencedStep;
+        let steps = SequencedStep { apply_duration };
         let executor = DurableExecutor {
             operations: &operations,
             steps: &steps,

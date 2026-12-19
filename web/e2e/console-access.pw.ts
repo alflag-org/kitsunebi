@@ -39,6 +39,20 @@ test('read-only console receives server output and reports a dropped connection'
   expect(commands).toEqual([]);
 });
 
+test('joins process chunks across UTF-8 boundaries without inserting line breaks', async ({ page }) => {
+  const socket = await openConsole(page, 'kitsunebi.v1.readonly');
+  const output = page.getByRole('textbox', { name: 'Console output' });
+  const bytes = Buffer.from('分割した日本語\n');
+  socket.send(bytes.subarray(0, 1));
+  socket.send(bytes.subarray(1, 10));
+  socket.send(bytes.subarray(10));
+  socket.send(Buffer.from('次の行です\n'));
+  await expect(output).toHaveValue('分割した日本語\n次の行です\n');
+  socket.send(bytes.subarray(0, 1));
+  await socket.close();
+  await expect(output).toHaveValue('分割した日本語\n次の行です\n[Binary output]');
+});
+
 test('displays UTF-8 console frames in order and recovers after invalid binary output', async ({ page }) => {
   const socket = await openConsole(page, 'kitsunebi.v1.readonly');
   await expect(page.getByRole('region', { name: 'Server console' }).getByRole('status')).toHaveText('Read-only');

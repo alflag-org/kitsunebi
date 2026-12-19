@@ -54,6 +54,15 @@
           "type": "string"
         }
       },
+      "ResourceId": {
+        "in": "path",
+        "name": "id",
+        "required": true,
+        "schema": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
       "StagedClassification": {
         "description": "Closed content classification. State, secret, and unknown content cannot be staged.",
         "in": "header",
@@ -389,6 +398,7 @@
                 "type": "string"
               },
               "session_id": {
+                "format": "uuid",
                 "type": "string"
               }
             },
@@ -419,6 +429,7 @@
                 "type": "string"
               },
               "session_id": {
+                "format": "uuid",
                 "type": "string"
               }
             },
@@ -481,6 +492,7 @@
                 "type": "string"
               },
               "session_id": {
+                "format": "uuid",
                 "type": "string"
               }
             },
@@ -662,6 +674,7 @@
                 "type": "string"
               },
               "session_id": {
+                "format": "uuid",
                 "type": "string"
               }
             },
@@ -726,6 +739,7 @@
                 "type": "string"
               },
               "session_id": {
+                "format": "uuid",
                 "type": "string"
               }
             },
@@ -2951,122 +2965,282 @@
         ],
         "type": "object"
       },
-      "SftpScanPayload": {
+      "SftpEndpoint": {
         "additionalProperties": false,
         "properties": {
-          "kind": {
-            "const": "sftp-scan"
+          "execution_binding_id": {
+            "format": "uuid",
+            "type": "string"
           },
-          "value": {
-            "additionalProperties": false,
-            "properties": {
-              "after_manifest_hash": {
-                "type": "string"
-              },
-              "before_manifest_hash": {
-                "type": "string"
-              },
-              "change_session_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "changed_paths": {
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "after_digest": {
-                      "pattern": "^[0-9a-fA-F]{64}$",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "before_digest": {
-                      "pattern": "^[0-9a-fA-F]{64}$",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "classification": {
-                      "enum": [
-                        "managed",
-                        "mutable_config",
-                        "artifact",
-                        "generated",
-                        "state",
-                        "secret",
-                        "unknown"
-                      ],
-                      "type": "string"
-                    },
-                    "kind": {
-                      "enum": [
-                        "added",
-                        "modified",
-                        "removed"
-                      ],
-                      "type": "string"
-                    },
-                    "path": {
-                      "maxLength": 4096,
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "path",
-                    "kind",
-                    "classification"
-                  ],
-                  "type": "object"
-                },
-                "maxItems": 4096,
-                "type": "array"
-              },
-              "endpoint_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "execution_binding_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "observed_at": {
-                "format": "uint64",
-                "minimum": 1,
-                "type": "integer"
-              },
-              "service_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "source": {
-                "enum": [
-                  "out_of_band",
-                  "provisioning",
-                  "operator"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "change_session_id",
-              "service_id",
-              "endpoint_id",
-              "execution_binding_id",
-              "before_manifest_hash",
-              "after_manifest_hash",
-              "changed_paths",
-              "observed_at",
-              "source"
-            ],
-            "type": "object"
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "provisioning_owned": {
+            "type": "boolean"
+          },
+          "root": {
+            "type": "string"
+          },
+          "service_id": {
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [
-          "kind",
-          "value"
+          "id",
+          "service_id",
+          "execution_binding_id",
+          "host",
+          "port",
+          "root",
+          "provisioning_owned"
+        ],
+        "type": "object"
+      },
+      "SftpEndpointList": {
+        "items": {
+          "$ref": "#/components/schemas/SftpEndpoint"
+        },
+        "type": "array"
+      },
+      "SftpScan": {
+        "additionalProperties": false,
+        "properties": {
+          "after_manifest_hash": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "before_manifest_hash": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "changed_paths": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "after_digest": {
+                  "pattern": "^[0-9a-fA-F]{64}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "before_digest": {
+                  "pattern": "^[0-9a-fA-F]{64}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "classification": {
+                  "enum": [
+                    "managed",
+                    "mutable_config",
+                    "artifact",
+                    "generated",
+                    "state",
+                    "secret",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "added",
+                    "modified",
+                    "removed"
+                  ],
+                  "type": "string"
+                },
+                "path": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "kind",
+                "classification"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "endpoint_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "execution_binding_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "request_hash": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "service_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "out_of_band",
+              "provisioning",
+              "operator"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "session_id",
+          "service_id",
+          "endpoint_id",
+          "execution_binding_id",
+          "before_manifest_hash",
+          "after_manifest_hash",
+          "changed_paths",
+          "observed_at",
+          "source",
+          "request_hash"
+        ],
+        "type": "object"
+      },
+      "SftpScanList": {
+        "items": {
+          "$ref": "#/components/schemas/SftpScan"
+        },
+        "type": "array"
+      },
+      "SftpScanPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "after_manifest_hash": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "before_manifest_hash": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": "string"
+          },
+          "change_session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "changed_paths": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "after_digest": {
+                  "pattern": "^[0-9a-fA-F]{64}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "before_digest": {
+                  "pattern": "^[0-9a-fA-F]{64}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "classification": {
+                  "enum": [
+                    "managed",
+                    "mutable_config",
+                    "artifact",
+                    "generated",
+                    "state",
+                    "secret",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "added",
+                    "modified",
+                    "removed"
+                  ],
+                  "type": "string"
+                },
+                "path": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "kind",
+                "classification"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "endpoint_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "execution_binding_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "out_of_band",
+              "provisioning",
+              "operator"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "change_session_id",
+          "service_id",
+          "endpoint_id",
+          "execution_binding_id",
+          "before_manifest_hash",
+          "after_manifest_hash",
+          "changed_paths",
+          "observed_at",
+          "source"
         ],
         "type": "object"
       },
@@ -3170,7 +3344,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "access.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/artifacts": {
       "get": {
@@ -3289,7 +3468,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "artifact.discover"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/audit-events": {
       "get": {
@@ -3355,7 +3539,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "audit.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/backups": {
       "get": {
@@ -3421,7 +3610,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/change-sessions": {
       "get": {
@@ -3541,9 +3735,19 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/change-sessions/{id}/accept": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "ApiV1ChangeSessionsIdAccept",
         "parameters": [
@@ -3612,6 +3816,11 @@
       }
     },
     "/api/v1/change-sessions/{id}/apply": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "ApiV1ChangeSessionsIdApply",
         "parameters": [
@@ -3680,6 +3889,11 @@
       }
     },
     "/api/v1/change-sessions/{id}/approve": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "ApiV1ChangeSessionsIdApprove",
         "parameters": [
@@ -3748,18 +3962,15 @@
       }
     },
     "/api/v1/change-sessions/{id}/execute-lifecycle": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "description": "Also requires the selected lifecycle action permission. Preparation persists a five-minute plan; execution uses that exact plan and never refreshes confirmed conditions. Browser requests require Origin and X-CSRF-Token.",
         "operationId": "ApiV1ChangeSessionsIdExecuteLifecycle",
         "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
           {
             "in": "header",
             "name": "Idempotency-Key",
@@ -3820,6 +4031,11 @@
       }
     },
     "/api/v1/change-sessions/{id}/plan": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "ApiV1ChangeSessionsIdPlan",
         "parameters": [
@@ -3888,6 +4104,11 @@
       }
     },
     "/api/v1/change-sessions/{id}/rollback": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "ApiV1ChangeSessionsIdRollback",
         "parameters": [
@@ -3956,6 +4177,11 @@
       }
     },
     "/api/v1/change-sessions/{id}/staged-content": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "stageChangeSessionContent",
         "parameters": [
@@ -4017,6 +4243,11 @@
       }
     },
     "/api/v1/change-sessions/{id}/verify": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "ApiV1ChangeSessionsIdVerify",
         "parameters": [
@@ -4148,7 +4379,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/clusters": {
       "get": {
@@ -4214,7 +4450,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/config": {
       "get": {
@@ -4280,7 +4521,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/endpoints": {
       "get": {
@@ -4346,7 +4592,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "endpoint.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units": {
       "get": {
@@ -4412,7 +4663,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/console": {
       "get": {
@@ -4440,7 +4696,12 @@
           "console.read",
           "console.send"
         ]
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/files": {
       "get": {
@@ -4478,7 +4739,12 @@
         ],
         "summary": "Browse files",
         "x-permission": "files.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/files/browse": {
       "get": {
@@ -4516,7 +4782,12 @@
         ],
         "summary": "Browse files",
         "x-permission": "files.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/files/diff": {
       "get": {
@@ -4554,7 +4825,12 @@
         ],
         "summary": "Diff a file",
         "x-permission": "files.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/files/download": {
       "get": {
@@ -4567,13 +4843,26 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
+              "application/octet-stream": {
                 "schema": {
                   "$ref": "#/components/schemas/BinaryFile"
                 }
+              },
+              "application/vnd.kitsunebi.file-metadata": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
-            "description": "success"
+            "description": "Attachment or metadata for protected content",
+            "headers": {
+              "Content-Disposition": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -4592,7 +4881,12 @@
         ],
         "summary": "Download a file",
         "x-permission": "files.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/files/read": {
       "get": {
@@ -4630,21 +4924,23 @@
         ],
         "summary": "Read a file",
         "x-permission": "files.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/execution-units/{id}/lifecycle/prepare": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "description": "Also requires the selected lifecycle action permission. Preparation persists a five-minute plan; execution uses that exact plan and never refreshes confirmed conditions. Browser requests require Origin and X-CSRF-Token.",
         "operationId": "ApiV1ExecutionUnitsIdLifecyclePrepare",
         "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
           {
             "in": "header",
             "name": "Idempotency-Key",
@@ -4798,7 +5094,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/operations": {
       "get": {
@@ -4864,7 +5165,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "operation.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/operations/{id}/events": {
       "get": {
@@ -4898,7 +5204,12 @@
         ],
         "summary": "Stream operation progress",
         "x-permission": "operation.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/proxy-instances": {
       "get": {
@@ -4964,7 +5275,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/proxy-pools": {
       "get": {
@@ -5030,7 +5346,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/runtime-profiles": {
       "get": {
@@ -5096,7 +5417,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/services": {
       "get": {
@@ -5162,7 +5488,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "service.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/session": {
       "post": {
@@ -5202,7 +5533,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResourceList"
+                  "$ref": "#/components/schemas/SftpEndpointList"
                 }
               }
             },
@@ -5224,7 +5555,11 @@
           }
         ],
         "summary": "List resource",
-        "x-permission": "endpoint.read"
+        "x-permission": "endpoint.read",
+        "x-permissions": [
+          "endpoint.read",
+          "files.read"
+        ]
       }
     },
     "/api/v1/sftp-endpoints/{id}": {
@@ -5235,7 +5570,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Resource"
+                  "$ref": "#/components/schemas/SftpEndpoint"
                 }
               }
             },
@@ -5257,10 +5592,24 @@
           }
         ],
         "summary": "Get resource",
-        "x-permission": "endpoint.read"
-      }
+        "x-permission": "endpoint.read",
+        "x-permissions": [
+          "endpoint.read",
+          "files.read"
+        ]
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/sftp-endpoints/{id}/scan": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ],
       "post": {
         "operationId": "sftpScan",
         "parameters": [
@@ -5275,7 +5624,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/MutationRequest"
+                "$ref": "#/components/schemas/SftpScanPayload"
               }
             }
           },
@@ -5286,11 +5635,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Operation"
+                  "$ref": "#/components/schemas/SftpScan"
                 }
               }
             },
-            "description": "operation"
+            "description": "Recorded observation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -5301,17 +5650,17 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "409": {
             "$ref": "#/components/responses/Conflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
-          "422": {
-            "$ref": "#/components/responses/Unsupported"
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimited"
+          "502": {
+            "description": "Provider unavailable"
           }
         },
         "security": [
@@ -5319,10 +5668,12 @@
             "cloudflareAccess": []
           }
         ],
-        "summary": "sftp-scan operation",
-        "x-action": "sftp-scan",
-        "x-command": "apply",
-        "x-permission": "change.plan"
+        "summary": "Record a change session's SFTP observation",
+        "x-permission": "change.plan",
+        "x-permissions": [
+          "change.plan",
+          "files.read"
+        ]
       }
     },
     "/api/v1/sftp-scans": {
@@ -5333,7 +5684,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResourceList"
+                  "$ref": "#/components/schemas/SftpScanList"
                 }
               }
             },
@@ -5355,7 +5706,11 @@
           }
         ],
         "summary": "List resource",
-        "x-permission": "service.read"
+        "x-permission": "service.read",
+        "x-permissions": [
+          "service.read",
+          "files.read"
+        ]
       }
     },
     "/api/v1/sftp-scans/{id}": {
@@ -5366,7 +5721,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Resource"
+                  "$ref": "#/components/schemas/SftpScan"
                 }
               }
             },
@@ -5388,8 +5743,17 @@
           }
         ],
         "summary": "Get resource",
-        "x-permission": "service.read"
-      }
+        "x-permission": "service.read",
+        "x-permissions": [
+          "service.read",
+          "files.read"
+        ]
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/api/v1/worlds": {
       "get": {
@@ -5455,7 +5819,12 @@
         ],
         "summary": "Get resource",
         "x-permission": "world.read"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceId"
+        }
+      ]
     },
     "/health": {
       "get": {

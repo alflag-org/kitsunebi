@@ -1274,7 +1274,13 @@ fn openapi_is_nonempty_and_has_all_management_resources() {
         );
     }
     let mut operation_ids = BTreeSet::new();
-    for path in paths.values() {
+    for (name, path) in paths {
+        if name.contains("{id}") {
+            assert_eq!(
+                path["parameters"][0]["$ref"], "#/components/parameters/ResourceId",
+                "{name}"
+            );
+        }
         if let Some(operation) = path.as_object() {
             for operation in operation.values() {
                 if let Some(id) = operation.get("operationId").and_then(|id| id.as_str()) {
@@ -1283,6 +1289,21 @@ fn openapi_is_nonempty_and_has_all_management_resources() {
             }
         }
     }
+    let scan = &paths["/api/v1/sftp-endpoints/{id}/scan"]["post"];
+    assert_eq!(
+        scan["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SftpScanPayload"
+    );
+    assert_eq!(
+        scan["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SftpScan"
+    );
+    let payload = &document["components"]["schemas"]["SftpScanPayload"]["properties"];
+    assert!(payload["change_session_id"].is_object());
+    assert!(payload.get("kind").is_none());
+    let download = &paths["/api/v1/execution-units/{id}/files/download"]["get"]["responses"]["200"];
+    assert!(download["content"]["application/octet-stream"].is_object());
+    assert!(download["content"]["application/vnd.kitsunebi.file-metadata"].is_object());
     assert_eq!(
         document["components"]["securitySchemes"]["cloudflareAccess"]["name"],
         "Cf-Access-Jwt-Assertion"

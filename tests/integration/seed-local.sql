@@ -50,3 +50,8 @@ INSERT IGNORE INTO access_policies (id, `key`, policy)
 VALUES ('00000000-0000-4000-8000-000000000012', 'fixture-no-approval', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["service.read","change.plan","change.apply","change.verify","change.accept","lifecycle.start","lifecycle.stop","lifecycle.restart"]}]');
 INSERT IGNORE INTO access_policy_bindings (id, policy_id, service_id)
 VALUES ('00000000-0000-4000-8000-000000000013', '00000000-0000-4000-8000-000000000012', '00000000-0000-4000-8000-0000000000a1');
+
+-- Detached policies must not supply the missing approval, even when the
+-- grant names the same service as the lifecycle operation.
+INSERT IGNORE INTO access_policies (id, `key`, policy)
+VALUES ('00000000-0000-4000-8000-000000000014', 'fixture-detached-approval', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["change.approve"]}]');

@@ -509,42 +509,6 @@ fn application_error(error: ApplicationError) -> ApiError {
         ApplicationError::BackupUnavailable | ApplicationError::Port(_) => ApiError::Backend,
     }
 }
-fn domain_permission(permission: ApiPermission) -> DomainPermission {
-    match permission {
-        ApiPermission::ServiceRead => DomainPermission::ServiceRead,
-        ApiPermission::LifecycleStart => DomainPermission::LifecycleStart,
-        ApiPermission::LifecycleStop => DomainPermission::LifecycleStop,
-        ApiPermission::LifecycleRestart => DomainPermission::LifecycleRestart,
-        ApiPermission::ServiceLifecycle => DomainPermission::ServiceLifecycle,
-        ApiPermission::ConsoleRead => DomainPermission::ConsoleRead,
-        ApiPermission::ConsoleSend => DomainPermission::ConsoleSend,
-        ApiPermission::FilesRead => DomainPermission::FilesRead,
-        ApiPermission::FilesWrite => DomainPermission::FilesWrite,
-        ApiPermission::FilesBatch => DomainPermission::FilesBatch,
-        ApiPermission::ArtifactDiscover => DomainPermission::ArtifactDiscover,
-        ApiPermission::ArtifactStage => DomainPermission::ArtifactStage,
-        ApiPermission::ArtifactActivate => DomainPermission::ArtifactActivate,
-        ApiPermission::ProxyRollout => DomainPermission::ProxyRollout,
-        ApiPermission::BackupCreate => DomainPermission::BackupCreate,
-        ApiPermission::BackupRestore => DomainPermission::BackupRestore,
-        ApiPermission::WorldRead => DomainPermission::WorldRead,
-        ApiPermission::WorldWrite => DomainPermission::WorldWrite,
-        ApiPermission::EndpointRead => DomainPermission::EndpointRead,
-        ApiPermission::EndpointWrite => DomainPermission::EndpointWrite,
-        ApiPermission::ServiceArchive => DomainPermission::ServiceArchive,
-        ApiPermission::ServicePurge => DomainPermission::ServicePurge,
-        ApiPermission::ChangePlan => DomainPermission::ChangePlan,
-        ApiPermission::ChangeApprove => DomainPermission::ChangeApprove,
-        ApiPermission::ChangeApply => DomainPermission::ChangeApply,
-        ApiPermission::ChangeVerify => DomainPermission::ChangeVerify,
-        ApiPermission::ChangeAccept => DomainPermission::ChangeAccept,
-        ApiPermission::ChangeRollback => DomainPermission::ChangeRollback,
-        ApiPermission::AuditRead => DomainPermission::AuditRead,
-        ApiPermission::AccessRead => DomainPermission::AccessRead,
-        ApiPermission::AccessManage => DomainPermission::AccessManage,
-        ApiPermission::OperationRead => DomainPermission::OperationRead,
-    }
-}
 
 fn domain_policy_role(role: kitsunebi_api::PolicyRole) -> DomainRole {
     match role {
@@ -660,42 +624,6 @@ fn mutation_permission(
         },
     }
 }
-fn api_permission_for_domain(permission: &DomainPermission) -> Vec<ApiPermission> {
-    match permission {
-        DomainPermission::ServiceRead => vec![ApiPermission::ServiceRead],
-        DomainPermission::LifecycleStart => vec![ApiPermission::LifecycleStart],
-        DomainPermission::LifecycleStop => vec![ApiPermission::LifecycleStop],
-        DomainPermission::LifecycleRestart => vec![ApiPermission::LifecycleRestart],
-        DomainPermission::ServiceLifecycle => vec![ApiPermission::ServiceLifecycle],
-        DomainPermission::ConsoleRead => vec![ApiPermission::ConsoleRead],
-        DomainPermission::ConsoleSend => vec![ApiPermission::ConsoleSend],
-        DomainPermission::FilesRead => vec![ApiPermission::FilesRead],
-        DomainPermission::FilesWrite => vec![ApiPermission::FilesWrite],
-        DomainPermission::FilesBatch => vec![ApiPermission::FilesBatch],
-        DomainPermission::ArtifactDiscover => vec![ApiPermission::ArtifactDiscover],
-        DomainPermission::ArtifactStage => vec![ApiPermission::ArtifactStage],
-        DomainPermission::ArtifactActivate => vec![ApiPermission::ArtifactActivate],
-        DomainPermission::ProxyRollout => vec![ApiPermission::ProxyRollout],
-        DomainPermission::BackupCreate => vec![ApiPermission::BackupCreate],
-        DomainPermission::BackupRestore => vec![ApiPermission::BackupRestore],
-        DomainPermission::WorldRead => vec![ApiPermission::WorldRead],
-        DomainPermission::WorldWrite => vec![ApiPermission::WorldWrite],
-        DomainPermission::EndpointRead => vec![ApiPermission::EndpointRead],
-        DomainPermission::EndpointWrite => vec![ApiPermission::EndpointWrite],
-        DomainPermission::ServiceArchive => vec![ApiPermission::ServiceArchive],
-        DomainPermission::ServicePurge => vec![ApiPermission::ServicePurge],
-        DomainPermission::ChangePlan => vec![ApiPermission::ChangePlan],
-        DomainPermission::ChangeApprove => vec![ApiPermission::ChangeApprove],
-        DomainPermission::ChangeApply => vec![ApiPermission::ChangeApply],
-        DomainPermission::ChangeVerify => vec![ApiPermission::ChangeVerify],
-        DomainPermission::ChangeAccept => vec![ApiPermission::ChangeAccept],
-        DomainPermission::ChangeRollback => vec![ApiPermission::ChangeRollback],
-        DomainPermission::AuditRead => vec![ApiPermission::AuditRead],
-        DomainPermission::AccessRead => vec![ApiPermission::AccessRead],
-        DomainPermission::AccessManage => vec![ApiPermission::AccessManage],
-        DomainPermission::OperationRead => vec![ApiPermission::OperationRead],
-    }
-}
 
 /// Object authorization backed by access-policy rows.  No JWT role or scope
 /// is consulted here; the verified subject is resolved to a database actor.
@@ -706,12 +634,6 @@ pub struct AccessChecker {
 impl AccessChecker {
     pub fn new(storage: MySqlStorage) -> Self {
         Self { storage }
-    }
-    async fn policies(&self) -> Result<Vec<AccessPolicy>, ApiError> {
-        self.storage
-            .list_access_policies()
-            .await
-            .map_err(|_| ApiError::Backend)
     }
     async fn allows(
         &self,
@@ -730,30 +652,10 @@ impl AccessChecker {
         if !identity_matches_service {
             return Ok(false);
         }
-        let candidates = api_permission_for_domain(&permission);
-        Ok(self.policies().await?.into_iter().any(|policy| {
-            candidates
-                .iter()
-                .copied()
-                .map(domain_permission)
-                .any(|candidate| policy.allows(actor, service, candidate))
-        }))
-    }
-    async fn service_ids(
-        &self,
-        actor: ActorId,
-        permission: DomainPermission,
-    ) -> Result<Vec<ServiceId>, ApiError> {
-        let mut services = BTreeSet::new();
-        for candidate in api_permission_for_domain(&permission) {
-            services.extend(
-                self.storage
-                    .service_ids_for_actor(actor, &domain_permission(candidate))
-                    .await
-                    .map_err(|_| ApiError::Backend)?,
-            );
-        }
-        Ok(services.into_iter().collect())
+        self.storage
+            .actor_can_access_service(actor, service, &permission)
+            .await
+            .map_err(|_| ApiError::Backend)
     }
     async fn resource_services(
         &self,
@@ -763,7 +665,11 @@ impl AccessChecker {
         permission: DomainPermission,
     ) -> Result<Vec<ServiceId>, ApiError> {
         let Some(id) = id else {
-            return self.service_ids(actor, permission).await;
+            return self
+                .storage
+                .service_ids_for_actor(actor, &permission)
+                .await
+                .map_err(|_| ApiError::Backend);
         };
         let uuid = if resource == "execution-units" {
             self.execution_binding_id(id)
@@ -820,13 +726,8 @@ impl AccessChecker {
         id: Option<&str>,
         permission: ApiPermission,
     ) -> Result<AccessDecision, ApiError> {
-        let actor_id = actor_id(actor)?;
-        let domain = domain_permission(permission);
-        let service_ids = self
-            .resource_services(resource, id, actor_id, domain)
-            .await?;
         let authorized = self
-            .authorized_service_ids_for(actor_id, &service_ids, domain)
+            .authorized_service_ids(actor, resource, id, permission)
             .await?;
         if authorized.is_empty() {
             return Err(ApiError::NotFound);
@@ -851,11 +752,10 @@ impl AccessChecker {
         permission: ApiPermission,
     ) -> Result<Vec<ServiceId>, ApiError> {
         let actor_id = actor_id(actor)?;
-        let domain = domain_permission(permission);
         let services = self
-            .resource_services(resource, id, actor_id, domain)
+            .resource_services(resource, id, actor_id, permission)
             .await?;
-        self.authorized_service_ids_for(actor_id, &services, domain)
+        self.authorized_service_ids_for(actor_id, &services, permission)
             .await
     }
 
@@ -878,13 +778,46 @@ impl AccessChecker {
 /// Maps cryptographically verified Access subjects to the database policy.
 /// Claims never carry role or service scopes.
 pub struct MysqlIdentityMapper {
-    checker: AccessChecker,
+    storage: MySqlStorage,
 }
 impl MysqlIdentityMapper {
     pub fn new(storage: MySqlStorage) -> Self {
-        Self {
-            checker: AccessChecker::new(storage),
+        Self { storage }
+    }
+
+    fn add_grant(
+        authorization: &mut kitsunebi_api::Authorization,
+        identity: &kitsunebi_storage::ActorIdentity,
+        service: ServiceId,
+        grant: AccessGrant,
+    ) -> Result<(), ApiError> {
+        if grant.actor != identity.actor_id || grant.service_scope != Some(service) {
+            return Ok(());
         }
+        if !actor_identity_matches_service(identity.kind, identity.service_id, service) {
+            return Err(ApiError::Unauthorized);
+        }
+        let mut permissions = grant
+            .permissions
+            .into_iter()
+            .filter(|permission| permission.role_allows(grant.role))
+            .peekable();
+        if permissions.peek().is_none() {
+            return Ok(());
+        }
+        authorization.role = match (authorization.role, grant.role) {
+            (ApiRole::PlatformAdmin, _) | (_, ApiRole::PlatformAdmin) => ApiRole::PlatformAdmin,
+            (ApiRole::Operator, _) | (_, ApiRole::Operator) => ApiRole::Operator,
+            (ApiRole::ServiceMaintainer, _) | (_, ApiRole::ServiceMaintainer) => {
+                ApiRole::ServiceMaintainer
+            }
+            _ => ApiRole::Auditor,
+        };
+        authorization
+            .service_scopes
+            .insert(service.as_uuid().to_string());
+        authorization.permissions.extend(permissions);
+        Ok(())
     }
 }
 #[async_trait]
@@ -893,7 +826,6 @@ impl IdentityMapper for MysqlIdentityMapper {
         let actor = Uuid::parse_str(&claims.subject).map_err(|_| ApiError::Unauthorized)?;
         let actor = ActorId::from_uuid(actor);
         let identity = self
-            .checker
             .storage
             .actor_identity(actor)
             .await
@@ -902,54 +834,27 @@ impl IdentityMapper for MysqlIdentityMapper {
         if identity.subject != claims.subject {
             return Err(ApiError::Unauthorized);
         }
-        match identity.kind {
-            kitsunebi_storage::ActorKind::Browser if identity.service_id.is_some() => {
-                return Err(ApiError::Unauthorized);
-            }
-            kitsunebi_storage::ActorKind::Service if identity.service_id.is_none() => {
-                return Err(ApiError::Unauthorized);
-            }
-            _ => {}
-        }
-        let kind = match identity.kind.as_str() {
-            "browser" => kitsunebi_api::ActorKind::Browser,
-            "service" => kitsunebi_api::ActorKind::Service,
+        let kind = match (identity.kind, identity.service_id) {
+            (kitsunebi_storage::ActorKind::Browser, None) => kitsunebi_api::ActorKind::Browser,
+            (kitsunebi_storage::ActorKind::Service, Some(_)) => kitsunebi_api::ActorKind::Service,
             _ => return Err(ApiError::Unauthorized),
         };
-        let policies = self.checker.policies().await?;
-        let mut role = ApiRole::Auditor;
-        let mut permissions = BTreeSet::new();
-        let mut service_scopes = BTreeSet::new();
-        for policy in policies {
+        let policies = self
+            .storage
+            .list_service_access_policies()
+            .await
+            .map_err(|_| ApiError::Backend)?;
+        let mut authorization = kitsunebi_api::Authorization {
+            role: ApiRole::Auditor,
+            permissions: BTreeSet::new(),
+            service_scopes: BTreeSet::new(),
+        };
+        for (service, policy) in policies {
             for grant in policy.grants {
-                if grant.actor != actor {
-                    continue;
-                }
-                if identity.kind == kitsunebi_storage::ActorKind::Service
-                    && grant.service_scope != identity.service_id
-                {
-                    return Err(ApiError::Unauthorized);
-                }
-                let platform_admin = matches!(grant.role, kitsunebi_domain::Role::PlatformAdmin);
-                role = match (role, grant.role) {
-                    (_, kitsunebi_domain::Role::PlatformAdmin) => ApiRole::PlatformAdmin,
-                    (ApiRole::PlatformAdmin, _) => ApiRole::PlatformAdmin,
-                    (_, kitsunebi_domain::Role::Operator) => ApiRole::Operator,
-                    (ApiRole::Operator, _) => ApiRole::Operator,
-                    (_, kitsunebi_domain::Role::ServiceMaintainer) => ApiRole::ServiceMaintainer,
-                    _ => ApiRole::Auditor,
-                };
-                if platform_admin {
-                    service_scopes.insert("*".into());
-                } else if let Some(service) = grant.service_scope {
-                    service_scopes.insert(service.as_uuid().to_string());
-                }
-                for domain_permission in grant.permissions {
-                    permissions.extend(api_permission_for_domain(&domain_permission));
-                }
+                Self::add_grant(&mut authorization, &identity, service, grant)?;
             }
         }
-        if permissions.is_empty() || service_scopes.is_empty() {
+        if authorization.permissions.is_empty() {
             return Err(ApiError::Forbidden);
         }
         Ok(VerifiedActor {
@@ -957,11 +862,7 @@ impl IdentityMapper for MysqlIdentityMapper {
             email: claims.email.clone(),
             common_name: claims.common_name.clone(),
             kind,
-            authorization: kitsunebi_api::Authorization {
-                role,
-                permissions,
-                service_scopes,
-            },
+            authorization,
         })
     }
 }
@@ -7890,17 +7791,6 @@ pub struct GameApFiles {
     pub upload_limit: usize,
 }
 impl GameApFiles {
-    async fn authorize(
-        &self,
-        actor: &VerifiedActor,
-        unit: &str,
-        permission: ApiPermission,
-    ) -> Result<(), ApiError> {
-        self.checker
-            .authorize(actor, "execution-units", Some(unit), permission)
-            .await
-            .map(|_| ())
-    }
     fn path(path: &str) -> Result<String, ApiError> {
         kitsunebi_api::validate_file_path(path)
     }
@@ -7911,27 +7801,14 @@ impl GameApFiles {
             Self::path(path)
         }
     }
-    async fn execution_binding_id(&self, unit: &str) -> Result<Option<Uuid>, ApiError> {
-        let row = sqlx::query("SELECT id FROM gameap_bindings WHERE execution_unit_ref = ?")
-            .bind(unit)
-            .fetch_optional(self.storage.pool())
-            .await
-            .map_err(|_| ApiError::Backend)?;
-        row.map(|row| {
-            let value: String = sqlx::Row::try_get(&row, "id").map_err(|_| ApiError::Backend)?;
-            Uuid::parse_str(&value).map_err(|_| ApiError::Backend)
-        })
-        .transpose()
-    }
-
     async fn resolve_execution(
         &self,
         actor: &VerifiedActor,
         unit: &str,
         permission: ApiPermission,
     ) -> Result<ResolvedExecution, ApiError> {
-        self.authorize(actor, unit, permission).await?;
         let binding_uuid = self
+            .checker
             .execution_binding_id(unit)
             .await?
             .ok_or(ApiError::NotFound)?;
@@ -7948,11 +7825,11 @@ impl GameApFiles {
             .map_err(|_| ApiError::NotFound)?
             .ok_or(ApiError::NotFound)?;
         let service = cluster_record.service_id;
-        let authorized = self
+        if !self
             .checker
-            .authorized_service_ids(actor, "execution-units", Some(unit), permission)
-            .await?;
-        if !authorized.contains(&service) {
+            .allows(actor_id(actor)?, service, permission)
+            .await?
+        {
             return Err(ApiError::NotFound);
         }
         let binding = self
@@ -11132,6 +11009,77 @@ mod tests {
                 && grants[0].role == DomainRole::Operator
                 && grants[0].permissions == vec![DomainPermission::FilesWrite]
         ));
+    }
+
+    #[test]
+    fn only_bound_and_role_permitted_grants_contribute_to_identity() {
+        let actor = ActorId::new();
+        let identity = kitsunebi_storage::ActorIdentity {
+            actor_id: actor,
+            subject: actor.as_uuid().to_string(),
+            kind: kitsunebi_storage::ActorKind::Browser,
+            service_id: None,
+        };
+        let service = ServiceId::new();
+        let other = ServiceId::new();
+        let mut authorization = kitsunebi_api::Authorization {
+            role: ApiRole::Auditor,
+            permissions: BTreeSet::new(),
+            service_scopes: BTreeSet::new(),
+        };
+        let approval = AccessGrant::for_actor(
+            actor,
+            DomainRole::PlatformAdmin,
+            Some(service),
+            vec![DomainPermission::ChangeApprove],
+        );
+        let unscoped = AccessGrant {
+            service_scope: None,
+            ..approval.clone()
+        };
+        let group = AccessGrant::for_group(
+            "operators",
+            DomainRole::Operator,
+            Some(service),
+            vec![DomainPermission::ChangeApprove],
+        )
+        .unwrap();
+        for (owner, grant) in [
+            (other, approval.clone()),
+            (service, unscoped),
+            (service, group),
+        ] {
+            MysqlIdentityMapper::add_grant(&mut authorization, &identity, owner, grant).unwrap();
+        }
+        assert!(authorization.permissions.is_empty());
+        assert!(authorization.service_scopes.is_empty());
+        assert_eq!(authorization.role, ApiRole::Auditor);
+
+        let audit = AccessGrant::for_actor(
+            actor,
+            DomainRole::Auditor,
+            Some(service),
+            vec![
+                DomainPermission::ServiceRead,
+                DomainPermission::ChangeApprove,
+            ],
+        );
+        MysqlIdentityMapper::add_grant(&mut authorization, &identity, service, audit).unwrap();
+        assert_eq!(
+            authorization.permissions,
+            BTreeSet::from([ApiPermission::ServiceRead])
+        );
+        MysqlIdentityMapper::add_grant(&mut authorization, &identity, service, approval).unwrap();
+        assert_eq!(authorization.role, ApiRole::PlatformAdmin);
+        assert!(
+            authorization
+                .permissions
+                .contains(&ApiPermission::ChangeApprove)
+        );
+        assert_eq!(
+            authorization.service_scopes,
+            BTreeSet::from([service.as_uuid().to_string()])
+        );
     }
 
     #[test]

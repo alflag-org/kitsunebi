@@ -7,21 +7,17 @@ use kitsunebi_domain::{ExecutionLifecycleAction, PlanStepAction};
 
 fn lifecycle_action(
     action: kitsunebi_api::ExecutionLifecycleAction,
-) -> (ExecutionLifecycleAction, ApiPermission, &'static str) {
+) -> (ExecutionLifecycleAction, &'static str) {
     match action {
-        kitsunebi_api::ExecutionLifecycleAction::Start => (
-            ExecutionLifecycleAction::Start,
-            ApiPermission::LifecycleStart,
-            "Start the execution unit.",
-        ),
+        kitsunebi_api::ExecutionLifecycleAction::Start => {
+            (ExecutionLifecycleAction::Start, "Start the execution unit.")
+        }
         kitsunebi_api::ExecutionLifecycleAction::Stop => (
             ExecutionLifecycleAction::Stop,
-            ApiPermission::LifecycleStop,
             "Stop the execution unit. Connected players will be disconnected.",
         ),
         kitsunebi_api::ExecutionLifecycleAction::Restart => (
             ExecutionLifecycleAction::Restart,
-            ApiPermission::LifecycleRestart,
             "Restart the execution unit. Connected players will be disconnected.",
         ),
     }
@@ -32,12 +28,20 @@ impl MysqlManagement {
         &self,
         actor: &VerifiedActor,
         unit: &str,
-        permission: ApiPermission,
+        action: ExecutionLifecycleAction,
     ) -> Result<ResolvedExecution, ApiError> {
+        let permission = match action {
+            ExecutionLifecycleAction::Start => ApiPermission::LifecycleStart,
+            ExecutionLifecycleAction::Stop => ApiPermission::LifecycleStop,
+            ExecutionLifecycleAction::Restart => ApiPermission::LifecycleRestart,
+        };
         let resolved = self
             .files
             .resolve_execution(actor, unit, permission)
             .await?;
+        // A proxy can have routes to several services. All grants must apply
+        // to the service selected for this execution, including approval.
+        let actor = actor_id(actor)?;
         for permission in [
             ApiPermission::ChangePlan,
             ApiPermission::ChangeApprove,
@@ -45,9 +49,13 @@ impl MysqlManagement {
             ApiPermission::ChangeVerify,
             ApiPermission::ChangeAccept,
         ] {
-            self.checker
-                .authorize(actor, "execution-units", Some(unit), permission)
-                .await?;
+            if !self
+                .checker
+                .allows(actor, resolved.service, permission)
+                .await?
+            {
+                return Err(ApiError::NotFound);
+            }
         }
         Ok(resolved)
     }
@@ -59,8 +67,8 @@ impl MysqlManagement {
         input: LifecycleRequest,
         key: &str,
     ) -> Result<LifecyclePreview, ApiError> {
-        let (action, permission, impact) = lifecycle_action(input.action);
-        let resolved = self.authorize_routine(actor, unit, permission).await?;
+        let (action, impact) = lifecycle_action(input.action);
+        let resolved = self.authorize_routine(actor, unit, action).await?;
         self.execution
             .require_capability(kitsunebi_gameap::Capability::Lifecycle)
             .map_err(application_error)?;
@@ -218,11 +226,6 @@ impl MysqlManagement {
                 "routine execution requires one lifecycle step",
             ));
         };
-        let permission = match action {
-            ExecutionLifecycleAction::Start => ApiPermission::LifecycleStart,
-            ExecutionLifecycleAction::Stop => ApiPermission::LifecycleStop,
-            ExecutionLifecycleAction::Restart => ApiPermission::LifecycleRestart,
-        };
         let service = self.session_service(&session).await?;
         let binding = self
             .app
@@ -231,10 +234,11 @@ impl MysqlManagement {
             .await
             .map_err(application_error)?;
         let resolved = self
-            .authorize_routine(actor, &binding.execution_unit_id, permission)
+            .authorize_routine(actor, &binding.execution_unit_id, *action)
             .await?;
         if resolved.service != service
             || resolved.cluster != session.target_cluster
+            || resolved.binding != binding
             || binding.fingerprint() != *expected_binding_hash
         {
             return Err(ApiError::Conflict);

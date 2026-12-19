@@ -1,5 +1,5 @@
 -- Deterministic local policy and topology fixture. Provider credentials remain
--- compose-only; every object here is non-secret and scoped to service A.
+-- compose-only. The two services exercise independent permission scopes.
 SET FOREIGN_KEY_CHECKS = 1;
 
 INSERT IGNORE INTO networks (id, `key`, display_name, metadata)
@@ -50,3 +50,28 @@ INSERT IGNORE INTO access_policies (id, `key`, policy)
 VALUES ('00000000-0000-4000-8000-000000000012', 'fixture-no-approval', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["service.read","change.plan","change.apply","change.verify","change.accept","lifecycle.start","lifecycle.stop","lifecycle.restart"]}]');
 INSERT IGNORE INTO access_policy_bindings (id, policy_id, service_id)
 VALUES ('00000000-0000-4000-8000-000000000013', '00000000-0000-4000-8000-000000000012', '00000000-0000-4000-8000-0000000000a1');
+
+-- Detached policies must not supply the missing approval, even when the
+-- grant names the same service as the lifecycle operation.
+INSERT IGNORE INTO access_policies (id, `key`, policy)
+VALUES ('00000000-0000-4000-8000-000000000014', 'fixture-detached-approval', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["change.approve"]}]');
+
+-- Both operators may read endpoint metadata on A, but the limited operator
+-- has file access only on B. No service grants it both permissions.
+INSERT IGNORE INTO access_policies (id, `key`, policy) VALUES
+('00000000-0000-4000-8000-000000000015', 'fixture-endpoint-read-a', '[{"actor":"00000000-0000-4000-8000-0000000000aa","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["endpoint.read"]},{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000a1","permissions":["endpoint.read"]}]'),
+('00000000-0000-4000-8000-000000000016', 'fixture-file-read-b', '[{"actor":"00000000-0000-4000-8000-0000000000ab","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000b1","permissions":["files.read"]}]');
+INSERT IGNORE INTO access_policy_bindings (id, policy_id, service_id) VALUES
+('00000000-0000-4000-8000-000000000017', '00000000-0000-4000-8000-000000000015', '00000000-0000-4000-8000-0000000000a1'),
+('00000000-0000-4000-8000-000000000018', '00000000-0000-4000-8000-000000000016', '00000000-0000-4000-8000-0000000000b1');
+INSERT IGNORE INTO sftp_endpoints (id, service_id, execution_binding_id, host, port, root, provisioning_owned) VALUES
+('00000000-0000-4000-8000-0000000000a4', '00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a3', 'a.example.invalid', 22, '/srv/game', TRUE),
+('00000000-0000-4000-8000-0000000000b4', '00000000-0000-4000-8000-0000000000b1', '00000000-0000-4000-8000-0000000000b3', 'b.example.invalid', 22, '/srv/game', TRUE);
+
+-- A visible service can have a GameAP binding before its first cluster is active.
+INSERT IGNORE INTO access_policies (id, `key`, policy)
+VALUES ('00000000-0000-4000-8000-000000000019', 'fixture-pending-policy', '[{"actor":"00000000-0000-4000-8000-0000000000aa","role":"operator","service_scope":"00000000-0000-4000-8000-0000000000c1","permissions":["service.read"]}]');
+INSERT IGNORE INTO services (id, network_id, `key`, display_name, ownership, audience, operator_model, trust_profile, lifecycle, availability, access_policy_id, backup_policy, metadata)
+VALUES ('00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-000000000001', 'fixture-pending', 'Pending service', 'first_party', 'public', 'central', 'trusted', 'planned', 'disabled', '00000000-0000-4000-8000-000000000019', '{}', '{}');
+INSERT IGNORE INTO gameap_bindings (id, service_id, execution_unit_ref, node_id, metadata)
+VALUES ('00000000-0000-4000-8000-0000000000c3', '00000000-0000-4000-8000-0000000000c1', '8', '1', '{}');

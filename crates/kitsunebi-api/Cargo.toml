@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 hex = "0.4"
-kitsunebi-application.workspace = true
 kitsunebi-domain.workspace = true
 async-trait = "0.1"
 async-stream = "0.3"

@@ -1,6 +1,10 @@
 //! Deterministic OpenAPI 3.1 document for the HTTP surface.
 
-use crate::{API_PREFIX, dto::ResourceKind};
+use crate::{
+    API_PREFIX,
+    dto::{MutationCommand, ResourceKind},
+    routes::read_permission,
+};
 use kitsunebi_domain::Permission;
 use serde_json::{Map, Value, json};
 
@@ -12,11 +16,26 @@ pub fn openapi_document() -> Value {
     for resource in ResourceKind::ALL {
         let collection = format!("{API_PREFIX}/{}", resource.as_str());
         let item = format!("{collection}/{{id}}");
-        let mut collection_methods = json!({
-            "get": resource_operation("List resource", resource_read_permission(resource), "ResourceList")
-        });
-        collection_methods["get"]["operationId"] =
-            Value::String(format!("list{}", operation_id_segment(resource.as_str())));
+        let permission = read_permission(resource).as_str();
+        let schema = match resource {
+            ResourceKind::SftpEndpoints => "SftpEndpoint",
+            ResourceKind::SftpScans => "SftpScan",
+            _ => "Resource",
+        };
+        let mut list = resource_operation("List resource", permission, &format!("{schema}List"));
+        let mut get = resource_operation("Get resource", permission, schema);
+        if matches!(
+            resource,
+            ResourceKind::SftpEndpoints | ResourceKind::SftpScans
+        ) {
+            let required = json!([permission, Permission::FilesRead.as_str()]);
+            list["x-permissions"] = required.clone();
+            get["x-permissions"] = required;
+        }
+        let name = operation_id_segment(resource.as_str());
+        list["operationId"] = Value::String(format!("list{name}"));
+        get["operationId"] = Value::String(format!("get{name}"));
+        let mut collection_methods = json!({"get": list});
         if resource == ResourceKind::ChangeSessions {
             collection_methods["post"] = begin_change_operation();
             collection_methods["post"]["operationId"] =
@@ -24,77 +43,20 @@ pub fn openapi_document() -> Value {
         }
         paths.insert(collection, collection_methods);
 
-        let mut item_methods = Map::new();
-        item_methods.insert(
-            "get".to_owned(),
-            resource_operation(
-                "Get resource",
-                resource_read_permission(resource),
-                "Resource",
-            ),
-        );
-        item_methods["get"]["operationId"] =
-            Value::String(format!("get{}", operation_id_segment(resource.as_str())));
-        paths.insert(item, Value::Object(item_methods));
+        paths.insert(item, json!({"get": get}));
     }
 
-    for (path, action, command, permission) in [
-        (
-            "/api/v1/change-sessions/{id}/plan",
-            "change-plan",
-            "plan",
-            "change.plan",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/approve",
-            "change-approve",
-            "approve",
-            "change.approve",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/apply",
-            "change-apply",
-            "apply",
-            "change.apply",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/verify",
-            "change-verify",
-            "verify",
-            "change.verify",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/accept",
-            "change-accept",
-            "accept",
-            "change.accept",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/rollback",
-            "change-rollback",
-            "rollback",
-            "change.rollback",
-        ),
-        // High-impact resource operations deliberately do not have direct
-        // action routes. They are represented by typed ChangePlan steps and
-        // can only execute through the persisted change-session lifecycle.
-    ] {
-        let mut operation = if path == "/api/v1/change-sessions/{id}/plan" {
-            plan_mutation_operation(action, command, permission)
-        } else if path == "/api/v1/change-sessions/{id}/approve" {
-            approval_mutation_operation(action, command, permission)
-        } else {
-            action_mutation_operation(action, command, permission)
+    for command in MutationCommand::ALL {
+        let path = command.path();
+        let action = format!("change-{}", command.as_str());
+        let build = match command {
+            MutationCommand::Plan => plan_mutation_operation,
+            MutationCommand::Approve => approval_mutation_operation,
+            _ => action_mutation_operation,
         };
-        if path == "/api/v1/execution-units/{id}/lifecycle" {
-            operation["x-permissions"] = json!([
-                Permission::LifecycleStart.as_str(),
-                Permission::LifecycleStop.as_str(),
-                Permission::LifecycleRestart.as_str()
-            ]);
-        }
-        operation["operationId"] = Value::String(operation_id_for_path(path));
-        paths.insert(path.to_owned(), json!({"post": operation}));
+        let mut operation = build(&action, command.as_str(), command.permission().as_str());
+        operation["operationId"] = Value::String(operation_id_for_path(&path));
+        paths.insert(path, json!({"post": operation}));
     }
     for (path, request, response) in [
         (
@@ -115,13 +77,13 @@ pub fn openapi_document() -> Value {
             "x-permissions": ["change.plan", "change.approve", "change.apply", "change.verify", "change.accept"],
             "description": "Also requires the selected lifecycle action permission. Preparation persists a five-minute plan; execution uses that exact plan and never refreshes confirmed conditions. Browser requests require Origin and X-CSRF-Token.",
             "parameters": [
-                {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
                 {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string", "maxLength": 128}}
             ],
             "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{request}")}}}},
             "responses": {
                 "200": {"description": "Persisted result", "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{response}")}}}},
-                "403": {"description": "Permission denied"}, "409": {"description": "Stale or unverifiable operation"}, "502": {"description": "Provider unavailable"}
+                "403": {"description": "Permission denied"}, "409": {"description": "Stale or unverifiable operation"},
+                "429": {"$ref": "#/components/responses/RateLimited"}, "502": {"description": "Provider unavailable"}
             }
         }}));
     }
@@ -135,14 +97,30 @@ pub fn openapi_document() -> Value {
         "/api/v1/change-sessions/{id}/staged-content".to_owned(),
         json!({"post": staged_content_operation()}),
     );
-    let mut sftp_scan = action_mutation_operation("sftp-scan", "apply", "change.plan");
-    if let Some(parameters) = sftp_scan["parameters"].as_array_mut() {
-        parameters.retain(|parameter| parameter["$ref"] != "#/components/parameters/RequestHash");
-    }
-    sftp_scan["operationId"] = Value::String("sftpScan".to_owned());
     paths.insert(
         "/api/v1/sftp-endpoints/{id}/scan".to_owned(),
-        json!({"post": sftp_scan}),
+        json!({"post": {
+            "operationId": "sftpScan",
+            "summary": "Record a change session's SFTP observation",
+            "security": [{"cloudflareAccess": []}],
+            "x-permission": Permission::ChangePlan.as_str(),
+            "x-permissions": [Permission::ChangePlan.as_str(), Permission::FilesRead.as_str()],
+            "parameters": [
+                {"$ref": "#/components/parameters/IdempotencyKey"},
+                {"$ref": "#/components/parameters/IfMatch"}
+            ],
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SftpScanPayload"}}}},
+            "responses": {
+                "200": {"description": "Recorded observation", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SftpScan"}}}},
+                "400": {"$ref": "#/components/responses/BadRequest"},
+                "401": {"$ref": "#/components/responses/Unauthorized"},
+                "403": {"$ref": "#/components/responses/Forbidden"},
+                "404": {"$ref": "#/components/responses/NotFound"},
+                "409": {"$ref": "#/components/responses/Conflict"},
+                "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+                "502": {"description": "Provider unavailable"}
+            }
+        }}),
     );
 
     paths.insert(
@@ -200,7 +178,7 @@ pub fn openapi_document() -> Value {
             "get": {
                 "operationId": "consoleRelay",
                 "summary": "Relay an authenticated console session",
-                "description": "WebSocket relay to the server-side ConsoleSession port. The browser never receives GameAP credentials, frames are bounded, and audit records contain only direction, size, and digest.",
+                "description": "Browsers offer kitsunebi.v1, optionally kitsunebi.v1.readonly, and a csrf.<token> subprotocol for commands. The relay selects kitsunebi.v1.readonly for a read-only grant when offered. Older clients receive kitsunebi.v1 with the same permission checks. GameAP credentials stay server-side. Frames are bounded and audit records contain only direction, size, and digest.",
                 "security": [{"cloudflareAccess": []}],
                 "x-permission": Permission::ConsoleRead.as_str(),
                 "x-permissions": [Permission::ConsoleRead.as_str(), Permission::ConsoleSend.as_str()],
@@ -249,6 +227,11 @@ pub fn openapi_document() -> Value {
     );
 
     insert_file_paths(&mut paths);
+    for (path, item) in &mut paths {
+        if path.contains("{id}") {
+            item["parameters"] = json!([{"$ref": "#/components/parameters/ResourceId"}]);
+        }
+    }
 
     json!({
         "openapi": "3.1.0",
@@ -269,6 +252,12 @@ pub fn openapi_document() -> Value {
                 }
             },
             "parameters": {
+                "ResourceId": {
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": {"type": "string", "minLength": 1}
+                },
                 "IdempotencyKey": {
                     "name": "Idempotency-Key",
                     "in": "header",
@@ -349,18 +338,6 @@ fn resource_operation(summary: &str, permission: &str, schema: &str) -> Value {
             "404": {"$ref": "#/components/responses/NotFound"}
         }
     })
-}
-
-fn resource_read_permission(resource: ResourceKind) -> &'static str {
-    match resource {
-        ResourceKind::Artifacts => Permission::ArtifactDiscover.as_str(),
-        ResourceKind::Worlds => Permission::WorldRead.as_str(),
-        ResourceKind::Endpoints => Permission::EndpointRead.as_str(),
-        ResourceKind::AccessPolicies => Permission::AccessRead.as_str(),
-        ResourceKind::AuditEvents => Permission::AuditRead.as_str(),
-        ResourceKind::Operations => Permission::OperationRead.as_str(),
-        _ => Permission::ServiceRead.as_str(),
-    }
 }
 
 fn public_operation(operation_id: &str, summary: &str, schema: &str) -> Value {
@@ -555,6 +532,16 @@ fn insert_file_paths(paths: &mut Map<String, Value>) {
         let path = format!("/api/v1/execution-units/{{id}}/{suffix}");
         let mut operation = resource_operation(summary, permission, schema);
         operation["operationId"] = Value::String(format!("{}File", suffix.replace('/', "")));
+        if suffix == "files/download" {
+            operation["responses"]["200"] = json!({
+                "description": "Attachment or metadata for protected content",
+                "headers": {"Content-Disposition": {"required": true, "schema": {"type": "string"}}},
+                "content": {
+                    "application/octet-stream": {"schema": {"$ref": "#/components/schemas/BinaryFile"}},
+                    "application/vnd.kitsunebi.file-metadata": {"schema": {"type": "string"}}
+                }
+            });
+        }
         let path_parameter = if matches!(suffix, "files" | "files/browse") {
             "FilePath"
         } else {
@@ -845,7 +832,19 @@ fn schemas() -> Value {
                 "permissions": {"type": "array", "items": {"$ref": "#/components/schemas/Permission"}}
             }
         },
-        "SftpScanPayload": sftp_scan_schema(),
+        "SftpEndpoint": object_schema(&[
+            "id", "service_id", "execution_binding_id", "host", "port", "root", "provisioning_owned",
+        ]),
+        "SftpEndpointList": {"type": "array", "items": {"$ref": "#/components/schemas/SftpEndpoint"}},
+        "SftpScanPayload": object_schema(&[
+            "change_session_id", "service_id", "endpoint_id", "execution_binding_id",
+            "before_manifest_hash", "after_manifest_hash", "changed_paths", "observed_at", "source",
+        ]),
+        "SftpScan": object_schema(&[
+            "id", "session_id", "service_id", "endpoint_id", "execution_binding_id",
+            "before_manifest_hash", "after_manifest_hash", "changed_paths", "observed_at", "source", "request_hash",
+        ]),
+        "SftpScanList": {"type": "array", "items": {"$ref": "#/components/schemas/SftpScan"}},
         "PlanStep": plan_step_schema(),
         "Operation": {
             "type": "object",
@@ -904,7 +903,7 @@ fn schemas() -> Value {
     })
 }
 
-fn typed_payload_schema(kind: &str, required: &[&str]) -> Value {
+fn object_schema(required: &[&str]) -> Value {
     let properties = required
         .iter()
         .map(|name| {
@@ -925,24 +924,13 @@ fn typed_payload_schema(kind: &str, required: &[&str]) -> Value {
                         }
                     }
                 }),
-                "candidate" => json!({"$ref": "#/components/schemas/ArtifactCandidate"}),
-                "target" => json!({"$ref": "#/components/schemas/BackupTarget"}),
-                "change_session_id" | "service_id" | "cluster_id" | "binding_id" | "endpoint_id" | "execution_binding_id" | "backup_id" | "plan_id" | "operation_id" => json!({"type": "string", "format": "uuid"}),
-                "manual_content" => json!({"type": ["array", "null"], "items": {"type": "integer", "minimum": 0, "maximum": 255}}),
-                "grants" => json!({"type": "array", "items": {"$ref": "#/components/schemas/PolicyGrant"}}),
-                "expected_world_version" | "expected_version" => json!({"type": "integer", "format": "uint64", "minimum": 0}),
-                "transition" => json!({
-                    "type": "string",
-                    "enum": ["planned", "testing", "active", "maintenance", "sunsetting", "archived"]
-                }),
-                "kind" => json!({
-                    "type": "string",
-                    "enum": ["change-snapshot", "world", "service-consistent", "external-database-reference"]
-                }),
-                "domain_revision" => json!({"type": "integer", "minimum": 0}),
+                "port" => json!({"type": "integer", "minimum": 1, "maximum": 65535}),
+                "provisioning_owned" => json!({"type": "boolean"}),
+                "id" | "session_id" | "change_session_id" | "service_id" | "endpoint_id"
+                | "execution_binding_id" | "plan_id" | "operation_id" => json!({"type": "string", "format": "uuid"}),
                 "observed_at" => json!({"type": "integer", "format": "uint64", "minimum": 1}),
                 "source" => json!({"type": "string", "enum": ["out_of_band", "provisioning", "operator"]}),
-                "plan_hash" | "digest" | "expected_digest" | "expected_manifest_digest" => {
+                "plan_hash" | "request_hash" | "before_manifest_hash" | "after_manifest_hash" => {
                     json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"})
                 }
                 _ => json!({"type": "string"}),
@@ -950,24 +938,22 @@ fn typed_payload_schema(kind: &str, required: &[&str]) -> Value {
             ((*name).to_owned(), schema)
         })
         .collect::<Map<String, Value>>();
-    let mut value = json!({
+    json!({
         "type": "object",
         "additionalProperties": false,
         "required": required,
         "properties": properties
-    });
-    if kind == "purge"
-        && let Some(confirmation) = value["properties"].get_mut("confirmation")
-    {
-        *confirmation = json!({"const": "PURGE"});
-    }
+    })
+}
+
+fn typed_payload_schema(kind: &str, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["kind", "value"],
         "properties": {
-                "kind": {"const": kind},
-            "value": value
+            "kind": {"const": kind},
+            "value": object_schema(required)
         }
     })
 }
@@ -1237,21 +1223,4 @@ fn plan_step_schema() -> Value {
         ),
     ];
     json!({"oneOf": variants.into_iter().map(|(kind, required)| step_variant(kind, required)).collect::<Vec<_>>()})
-}
-
-fn sftp_scan_schema() -> Value {
-    typed_payload_schema(
-        "sftp-scan",
-        &[
-            "change_session_id",
-            "service_id",
-            "endpoint_id",
-            "execution_binding_id",
-            "before_manifest_hash",
-            "after_manifest_hash",
-            "changed_paths",
-            "observed_at",
-            "source",
-        ],
-    )
 }

@@ -1,29 +1,22 @@
-export const routeSurfaces = [
-  ['services', 'Services'],
-  ['service-detail', 'Service detail'],
-  ['clusters', 'Clusters'],
-  ['cluster-revisions', 'Cluster revisions'],
-  ['execution-units', 'Execution units'],
-  ['worlds', 'Worlds'],
-  ['proxy-pools', 'Proxy pools'],
-  ['proxy-instances', 'Proxy instances'],
-  ['external-endpoints', 'External endpoints'],
-  ['console', 'Console'],
-  ['files', 'Files'],
-  ['file-diff', 'File diff'],
-  ['artifacts', 'Artifacts'],
-  ['plugins-mods', 'Plugins / mods'],
-  ['change-sessions', 'Change sessions'],
-  ['operations', 'Operations'],
-  ['backups-restore', 'Backups / restore'],
-  ['access-policies', 'Access policies'],
-  ['lifecycle-decisions', 'Lifecycle / decisions'],
-  ['audit', 'Audit']
+export const serverTabs = [
+  { path: 'execution-units', label: 'Power' },
+  { path: 'console', label: 'Console' },
+  { path: 'files', label: 'Files' }
 ] as const;
 
-export type Surface = (typeof routeSurfaces)[number][1] | 'Dashboard';
+export type ExecutionUnit = { id: string; name?: string; display_name?: string; service_id?: string };
+export type Server = { id: string; name: string; label: string };
 
-export function surfaceFromPath(path: string | undefined): Surface {
-  const entry = routeSurfaces.find(([slug]) => slug === (path ?? '').split('/')[0]);
-  return entry?.[1] ?? 'Dashboard';
+export function serverList(units: ExecutionUnit[], serviceId: string | null): Server[] {
+  const named = units.map(unit => ({
+    id: unit.id,
+    serviceId: unit.service_id,
+    name: unit.name || unit.display_name || 'Server ' + unit.id.slice(-8)
+  }));
+  // A literal server name can also match a disambiguated label. Use the same
+  // format for the entire list, including when filtering by service.
+  const showIds = new Set(named.map(unit => unit.name)).size < named.length;
+  return named
+    .filter(unit => !serviceId || unit.serviceId === serviceId)
+    .map(({ id, name }) => ({ id, name, label: showIds ? `${name} (${id})` : name }));
 }

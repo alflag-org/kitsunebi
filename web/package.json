@@ -13,13 +13,17 @@
   "devDependencies": {
     "@playwright/test": "^1.65.1",
     "@sveltejs/adapter-static": "^4.0.1",
-    "@sveltejs/kit": "^3.3.1",
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
-    "@types/node": "^22.20.5",
+    "@sveltejs/kit": "^3.5.3",
+    "@sveltejs/ts-content-mapper": "^0.2.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
+    "@types/node": "^26.6.11",
     "svelte": "^5.58.0",
-    "svelte-check": "^4.7.8",
-    "typescript": "^6.0.3",
-    "vite": "^8.3.8",
+    "svelte-check": "^4.8.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.0",
     "vitest": "^5.1.1"
+  },
+  "dependencies": {
+    "bootstrap": "5.3.9"
   }
 }

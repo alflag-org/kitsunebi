@@ -14,7 +14,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, Request},
+    http::{HeaderMap, HeaderValue, Request, StatusCode},
     response::IntoResponse,
 };
 use jsonwebtoken::jwk::{Jwk, JwkSet};
@@ -368,6 +368,12 @@ async fn origin_csrf_and_actor_rate_limit_are_enforced() {
     check_state_change(&security, &headers, &actor)
         .await
         .unwrap();
+    headers.append("x-csrf-token", HeaderValue::from_static("other"));
+    assert_eq!(
+        check_state_change(&security, &headers, &actor).await,
+        Err(ApiError::Forbidden)
+    );
+    headers.insert("x-csrf-token", HeaderValue::from_static("csrf"));
     headers.insert("origin", HeaderValue::from_static("https://evil.example"));
     assert!(
         check_state_change(&security, &headers, &actor)
@@ -400,6 +406,50 @@ async fn origin_csrf_and_actor_rate_limit_are_enforced() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn routine_lifecycle_requests_share_the_actor_rate_limit() {
+    let mut settings = security();
+    Arc::get_mut(&mut settings).unwrap().dangerous_rate_limit = 1;
+    let app = router(
+        Arc::new(InMemoryManagementApi::default()),
+        authenticator(),
+        settings,
+    )
+    .unwrap();
+    let token = signed(claims(json!("test-aud")), Algorithm::RS256);
+    let request = |uri: &str, payload: serde_json::Value| {
+        Request::post(uri)
+            .header("cf-access-jwt-assertion", &token)
+            .header("content-type", "application/json")
+            .header("origin", "https://panel.example")
+            .header("x-csrf-token", "csrf")
+            .header("idempotency-key", "test-operation")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    let prepare = || {
+        request(
+            "/api/v1/execution-units/6/lifecycle/prepare",
+            json!({"action": "start"}),
+        )
+    };
+    // The in-memory port has no execution backend. Only the first request reaches it.
+    assert_eq!(
+        app.clone().oneshot(prepare()).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let execute = request(
+        "/api/v1/change-sessions/00000000-0000-0000-0000-000000000003/execute-lifecycle",
+        json!({"plan_id": "00000000-0000-0000-0000-000000000004", "plan_hash": "b".repeat(64)}),
+    );
+    for request in [execute, prepare()] {
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
 }
 
 #[test]
@@ -704,6 +754,78 @@ async fn console_port_keeps_backend_frames_separate_from_client_input() {
     assert_eq!(console.sent_frames().len(), 1);
     assert!(console.receive().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn console_upgrade_negotiates_read_only_from_the_servers_grant() {
+    let token = signed(claims(json!("test-aud")), Algorithm::RS256);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let modern = "kitsunebi.v1, kitsunebi.v1.readonly, csrf.csrf";
+    let legacy = "kitsunebi.v1, csrf.csrf";
+    for can_send in [false, true] {
+        let mut identity = mapper();
+        if !can_send {
+            Arc::get_mut(&mut identity)
+                .unwrap()
+                .permissions
+                .remove(&crate::Permission::ConsoleSend);
+        }
+        let auth = Authenticator::new(
+            config(),
+            Arc::new(StaticJwks::new(JwkSet { keys: vec![jwk()] })),
+            identity,
+        )
+        .unwrap();
+        let api = Arc::new(InMemoryManagementApi::default());
+        api.insert("execution-units", "6", json!({})).await;
+        let app = router(api, Arc::new(auth), security()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/v1/execution-units/6/console",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let authorized = if can_send {
+            "kitsunebi.v1"
+        } else {
+            "kitsunebi.v1.readonly"
+        };
+        let no_csrf = "kitsunebi.v1, kitsunebi.v1.readonly";
+        let duplicate = "kitsunebi.v1, kitsunebi.v1.readonly, kitsunebi.v1.readonly";
+        let legacy_read_only = (!can_send).then_some("kitsunebi.v1");
+        for (offer, expected) in [
+            (modern, Some(authorized)),
+            (legacy, Some("kitsunebi.v1")),
+            (no_csrf, (!can_send).then_some(authorized)),
+            ("kitsunebi.v1, csrf.wrong", legacy_read_only),
+            ("kitsunebi.v1.readonly, csrf.csrf", None),
+            (duplicate, None),
+            ("kitsunebi.v1, csrf.csrf, csrf.csrf", None),
+            ("kitsunebi.v1, unknown", None),
+        ] {
+            let response = client
+                .get(url.as_str())
+                .header("cf-access-jwt-assertion", token.as_str())
+                .header("origin", "https://panel.example")
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-protocol", offer)
+                .send()
+                .await
+                .unwrap();
+            if let Some(protocol) = expected {
+                assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+                assert_eq!(response.headers()["sec-websocket-protocol"], protocol);
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        server.abort();
+    }
+}
+
 fn unix_now_for_test() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1152,7 +1274,13 @@ fn openapi_is_nonempty_and_has_all_management_resources() {
         );
     }
     let mut operation_ids = BTreeSet::new();
-    for path in paths.values() {
+    for (name, path) in paths {
+        if name.contains("{id}") {
+            assert_eq!(
+                path["parameters"][0]["$ref"], "#/components/parameters/ResourceId",
+                "{name}"
+            );
+        }
         if let Some(operation) = path.as_object() {
             for operation in operation.values() {
                 if let Some(id) = operation.get("operationId").and_then(|id| id.as_str()) {
@@ -1161,6 +1289,21 @@ fn openapi_is_nonempty_and_has_all_management_resources() {
             }
         }
     }
+    let scan = &paths["/api/v1/sftp-endpoints/{id}/scan"]["post"];
+    assert_eq!(
+        scan["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SftpScanPayload"
+    );
+    assert_eq!(
+        scan["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SftpScan"
+    );
+    let payload = &document["components"]["schemas"]["SftpScanPayload"]["properties"];
+    assert!(payload["change_session_id"].is_object());
+    assert!(payload.get("kind").is_none());
+    let download = &paths["/api/v1/execution-units/{id}/files/download"]["get"]["responses"]["200"];
+    assert!(download["content"]["application/octet-stream"].is_object());
+    assert!(download["content"]["application/vnd.kitsunebi.file-metadata"].is_object());
     assert_eq!(
         document["components"]["securitySchemes"]["cloudflareAccess"]["name"],
         "Cf-Access-Jwt-Assertion"

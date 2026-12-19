@@ -1353,6 +1353,34 @@ impl MySqlStorage {
         Ok(services)
     }
 
+    /// Resolve direct, service-bound and cluster-bound policies in one query.
+    /// A shared policy contributes a separate row for each owning service.
+    pub async fn list_service_access_policies(
+        &self,
+    ) -> Result<Vec<(kitsunebi_domain::ServiceId, AccessPolicy)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT s.id AS service_id, p.id, p.policy
+             FROM services s JOIN access_policies p ON p.id = s.access_policy_id
+             UNION
+             SELECT s.id, p.id, p.policy FROM access_policy_bindings b
+             JOIN services s ON s.id = b.service_id
+             JOIN access_policies p ON p.id = b.policy_id
+             UNION
+             SELECT c.service_id, p.id, p.policy FROM access_policy_bindings b
+             JOIN clusters c ON c.id = b.cluster_id
+             JOIN access_policies p ON p.id = b.policy_id",
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let service = kitsunebi_domain::ServiceId::from_uuid(uuid(row, "service_id")?);
+                Ok((service, row_policy(row)?))
+            })
+            .collect()
+    }
+
     /// Return service ids for which an actor has the requested permission.
     /// The policy JSON is evaluated against rows linked to each service; no
     /// authorization decision is made from an id supplied by the caller.
@@ -1376,21 +1404,8 @@ impl MySqlStorage {
         if let AccessPrincipal::Actor(actor) = principal {
             self.require_actor_identity(*actor).await?;
         }
-        let rows = sqlx::query(
-            "SELECT s.id AS service_id, p.id AS policy_id, p.policy FROM services s JOIN access_policies p ON p.id = s.access_policy_id UNION SELECT s.id, p.id, p.policy FROM access_policy_bindings b JOIN services s ON s.id = b.service_id JOIN access_policies p ON p.id = b.policy_id UNION SELECT c.service_id, p.id, p.policy FROM access_policy_bindings b JOIN clusters c ON c.id = b.cluster_id JOIN access_policies p ON p.id = b.policy_id",
-        )
-        .fetch_all(self.pool())
-        .await
-        .map_err(db)?;
         let mut services = Vec::new();
-        for row in rows {
-            let service_id = kitsunebi_domain::ServiceId::from_uuid(uuid(&row, "service_id")?);
-            let policy_id = kitsunebi_domain::PolicyId::from_uuid(uuid(&row, "policy_id")?);
-            let grants: Vec<AccessGrant> = json_col(&row, "policy")?;
-            let policy = AccessPolicy {
-                id: policy_id,
-                grants,
-            };
+        for (service_id, policy) in self.list_service_access_policies().await? {
             if policy.allows_principal(principal, service_id, *permission) {
                 services.push(service_id);
             }

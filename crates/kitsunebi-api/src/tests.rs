@@ -368,6 +368,12 @@ async fn origin_csrf_and_actor_rate_limit_are_enforced() {
     check_state_change(&security, &headers, &actor)
         .await
         .unwrap();
+    headers.append("x-csrf-token", HeaderValue::from_static("other"));
+    assert_eq!(
+        check_state_change(&security, &headers, &actor).await,
+        Err(ApiError::Forbidden)
+    );
+    headers.insert("x-csrf-token", HeaderValue::from_static("csrf"));
     headers.insert("origin", HeaderValue::from_static("https://evil.example"));
     assert!(
         check_state_change(&security, &headers, &actor)
@@ -400,6 +406,50 @@ async fn origin_csrf_and_actor_rate_limit_are_enforced() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn routine_lifecycle_requests_share_the_actor_rate_limit() {
+    let mut settings = security();
+    Arc::get_mut(&mut settings).unwrap().dangerous_rate_limit = 1;
+    let app = router(
+        Arc::new(InMemoryManagementApi::default()),
+        authenticator(),
+        settings,
+    )
+    .unwrap();
+    let token = signed(claims(json!("test-aud")), Algorithm::RS256);
+    let request = |uri: &str, payload: serde_json::Value| {
+        Request::post(uri)
+            .header("cf-access-jwt-assertion", &token)
+            .header("content-type", "application/json")
+            .header("origin", "https://panel.example")
+            .header("x-csrf-token", "csrf")
+            .header("idempotency-key", "test-operation")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    let prepare = || {
+        request(
+            "/api/v1/execution-units/6/lifecycle/prepare",
+            json!({"action": "start"}),
+        )
+    };
+    // The in-memory port has no execution backend. Only the first request reaches it.
+    assert_eq!(
+        app.clone().oneshot(prepare()).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let execute = request(
+        "/api/v1/change-sessions/00000000-0000-0000-0000-000000000003/execute-lifecycle",
+        json!({"plan_id": "00000000-0000-0000-0000-000000000004", "plan_hash": "b".repeat(64)}),
+    );
+    for request in [execute, prepare()] {
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
 }
 
 #[test]

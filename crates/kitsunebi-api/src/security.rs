@@ -132,7 +132,7 @@ impl HmacCsrfValidator {
         let digest = self.digest(actor, expiry)?;
         Ok(format!(
             "{HMAC_TOKEN_VERSION}.{expiry}.{}",
-            encode_hex(&digest)
+            hex::encode(digest)
         ))
     }
 
@@ -150,7 +150,8 @@ impl HmacCsrfValidator {
         let Ok(expected) = self.digest(actor, expiry) else {
             return false;
         };
-        let Ok(actual) = decode_hex(encoded_digest) else {
+        let mut actual = [0_u8; HMAC_DIGEST_BYTES];
+        if hex::decode_to_slice(encoded_digest, &mut actual).is_err() {
             return false;
         };
         // The fixed-size equality check is constant-time. The expected value
@@ -213,41 +214,10 @@ fn parse_hmac_token(token: &str) -> Option<(u64, &str)> {
         || (expiry.len() > 1 && expiry.starts_with('0'))
         || !expiry.bytes().all(|byte| byte.is_ascii_digit())
         || digest.len() != HMAC_DIGEST_BYTES * 2
-        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return None;
     }
     Some((expiry.parse().ok()?, digest))
-}
-
-fn decode_hex(value: &str) -> Result<[u8; HMAC_DIGEST_BYTES], ()> {
-    if value.len() != HMAC_DIGEST_BYTES * 2 {
-        return Err(());
-    }
-    let mut output = [0_u8; HMAC_DIGEST_BYTES];
-    for (index, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        output[index] = (hex_value(chunk[0]).ok_or(())? << 4) | hex_value(chunk[1]).ok_or(())?;
-    }
-    Ok(output)
-}
-
-fn hex_value(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn encode_hex(value: &[u8; HMAC_DIGEST_BYTES]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(HMAC_DIGEST_BYTES * 2);
-    for byte in value {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 fn unix_now() -> u64 {
@@ -255,17 +225,6 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{HMAC_DIGEST_BYTES, decode_hex};
-
-    #[test]
-    fn decode_hex_rejects_non_exact_lengths() {
-        assert!(decode_hex("0").is_err());
-        assert!(decode_hex(&"0".repeat(HMAC_DIGEST_BYTES * 2 + 2)).is_err());
-    }
 }
 
 /// Exact-origin and request-limit settings.
@@ -348,6 +307,9 @@ pub async fn check_state_change(
         }
         ActorKind::Browser => {
             check_origin(config, headers)?;
+            if headers.get_all("x-csrf-token").iter().count() != 1 {
+                return Err(ApiError::Forbidden);
+            }
             let token = headers
                 .get("x-csrf-token")
                 .and_then(|v| v.to_str().ok())

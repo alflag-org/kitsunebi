@@ -3,9 +3,9 @@ use crate::{
     API_PREFIX,
     auth::{self, Authenticator},
     dto::{
-        ArtifactDiscoverPayload, ChangeApprovalDto, ChangeBeginPayload, ChangeSessionDto,
-        FileDiffDto, FileEntryDto, FileReadDto, MutationAction, MutationCommand, MutationRequest,
-        OperationDto, ResourceDto, ResourceKind, SessionDto, safe_content_disposition,
+        ArtifactDiscoverPayload, ChangeBeginPayload, ChangeSessionDto, FileDiffDto, FileEntryDto,
+        FileReadDto, MutationAction, MutationCommand, MutationRequest, OperationDto, ResourceDto,
+        ResourceKind, SessionDto, safe_content_disposition,
     },
     error::ApiError,
     ports::{
@@ -23,7 +23,7 @@ use axum::{
     body::Body,
     body::Bytes,
     extract::{
-        Extension, OriginalUri, Path, Query, State, WebSocketUpgrade,
+        Extension, Path, Query, State, WebSocketUpgrade,
         rejection::{JsonRejection, QueryRejection},
     },
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
@@ -58,18 +58,6 @@ const SSE_LIFETIME: Duration = Duration::from_secs(2 * 60 * 60);
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
 
-struct MutationDispatch<'a> {
-    state: ApiState,
-    actor: VerifiedActor,
-    request_id: RequestId,
-    resource: &'a str,
-    id: Option<&'a str>,
-    command: MutationCommand,
-    action: MutationAction,
-    headers: HeaderMap,
-    body: Result<Json<MutationRequest>, JsonRejection>,
-}
-
 /// Shared route dependencies.
 #[derive(Clone)]
 pub struct ApiState {
@@ -92,6 +80,30 @@ impl ApiState {
             limiter: Arc::new(DangerRateLimiter::default()),
         })
     }
+
+    async fn check_rate_limit(&self, actor: &VerifiedActor) -> Result<(), ApiError> {
+        self.limiter
+            .check(
+                actor,
+                self.security.dangerous_rate_limit,
+                self.security.dangerous_rate_window,
+            )
+            .await
+    }
+
+    async fn lifecycle_request<'a, T>(
+        &self,
+        actor: &VerifiedActor,
+        headers: &'a HeaderMap,
+        body: Result<Json<T>, JsonRejection>,
+    ) -> Result<(T, &'a str), ApiError> {
+        require_json(headers, self.security.body_limit)?;
+        check_state_change(&self.security, headers, actor).await?;
+        let key = required_header(headers, "idempotency-key", 128)?;
+        let request = parse_json_body(body)?;
+        self.check_rate_limit(actor).await?;
+        Ok((request, key))
+    }
 }
 
 /// Build the public health endpoints and authenticated management API.
@@ -110,8 +122,17 @@ pub fn router(
             protected = protected.route(&item, axum::routing::get(get_sftp_endpoint));
             continue;
         }
-        protected = protected.route(&collection, axum::routing::get(list));
-        protected = protected.route(&item, axum::routing::get(get));
+        protected = protected.route(
+            &collection,
+            axum::routing::get(list).layer(Extension(resource)),
+        );
+        protected = protected.route(&item, axum::routing::get(get).layer(Extension(resource)));
+    }
+    for command in MutationCommand::ALL {
+        protected = protected.route(
+            &command.path(),
+            axum::routing::post(change_session_command).layer(Extension(command)),
+        );
     }
     protected = protected
         .route(
@@ -125,30 +146,6 @@ pub fn router(
         .route(
             "/api/v1/change-sessions",
             axum::routing::post(begin_change_session),
-        )
-        .route(
-            "/api/v1/change-sessions/{id}/plan",
-            axum::routing::post(plan_change),
-        )
-        .route(
-            "/api/v1/change-sessions/{id}/approve",
-            axum::routing::post(approve_change),
-        )
-        .route(
-            "/api/v1/change-sessions/{id}/apply",
-            axum::routing::post(explicit_mutate),
-        )
-        .route(
-            "/api/v1/change-sessions/{id}/verify",
-            axum::routing::post(explicit_mutate),
-        )
-        .route(
-            "/api/v1/change-sessions/{id}/accept",
-            axum::routing::post(explicit_mutate),
-        )
-        .route(
-            "/api/v1/change-sessions/{id}/rollback",
-            axum::routing::post(explicit_mutate),
         )
         .route(
             "/api/v1/artifacts/discover",
@@ -230,9 +227,8 @@ pub fn router(
 async fn list(
     State(state): State<ApiState>,
     Extension(actor): Extension<VerifiedActor>,
-    OriginalUri(uri): OriginalUri,
+    Extension(resource): Extension<ResourceKind>,
 ) -> Result<Json<Vec<ResourceDto>>, ApiError> {
-    let resource = resource_from_path(uri.path())?;
     state
         .management
         .authorize(&actor, resource.as_str(), None, read_permission(resource))
@@ -251,14 +247,7 @@ async fn session(
         return Err(ApiError::Forbidden);
     }
     check_origin(&state.security, &headers)?;
-    state
-        .limiter
-        .check(
-            &actor,
-            state.security.dangerous_rate_limit,
-            state.security.dangerous_rate_window,
-        )
-        .await?;
+    state.check_rate_limit(&actor).await?;
     let mut response = Json(SessionDto {
         csrf_token: state.security.csrf.issue(&actor)?,
     })
@@ -291,10 +280,9 @@ async fn begin_change_session(
 async fn get(
     State(state): State<ApiState>,
     Extension(actor): Extension<VerifiedActor>,
-    OriginalUri(uri): OriginalUri,
+    Extension(resource): Extension<ResourceKind>,
     Path(id): Path<String>,
 ) -> Result<Json<ResourceDto>, ApiError> {
-    let resource = resource_from_path(uri.path())?;
     state
         .management
         .authorize(
@@ -307,15 +295,6 @@ async fn get(
     Ok(Json(
         state.management.get(resource.as_str(), &id, &actor).await?,
     ))
-}
-
-fn resource_from_path(path: &str) -> Result<ResourceKind, ApiError> {
-    let resource = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .nth(2)
-        .ok_or(ApiError::NotFound)?;
-    ResourceKind::parse(resource)
 }
 
 async fn list_sftp_endpoints(
@@ -351,140 +330,71 @@ async fn get_sftp_endpoint(
         .map(Json)
 }
 
-/// Action routes use the mutation envelope, but bind a closed operation name
-/// to a concrete resource and object path.
-async fn explicit_mutate(
+async fn change_session_command(
     State(state): State<ApiState>,
     Extension(actor): Extension<VerifiedActor>,
     Extension(request_id): Extension<RequestId>,
-    OriginalUri(uri): OriginalUri,
+    Extension(command): Extension<MutationCommand>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Result<Json<MutationRequest>, JsonRejection>,
-) -> Result<Json<OperationDto>, ApiError> {
+) -> Result<Response, ApiError> {
     validate_uuid_path(&id, "change_session_id")?;
-    let action_name = uri_action_name(uri.path());
-    let command = match action_name {
-        "apply" => MutationCommand::Apply,
-        "verify" => MutationCommand::Verify,
-        "accept" => MutationCommand::Accept,
-        "rollback" => MutationCommand::Rollback,
-        _ => return Err(ApiError::NotFound),
+    let resource = ResourceKind::ChangeSessions.as_str();
+    require_json(&headers, state.security.body_limit)?;
+    let request = parse_json_body(body)?;
+    request.validate_for(resource, command, MutationAction::Change)?;
+    validate_request_hash_header(&headers, &request.request_hash)?;
+    check_state_change(&state.security, &headers, &actor).await?;
+    state
+        .management
+        .authorize(&actor, resource, Some(&id), command.permission())
+        .await?;
+    let key = required_header(&headers, "idempotency-key", 128)?;
+    let if_match = required_header(&headers, "if-match", 256)?;
+    let now = unix_now();
+    if request.expires_at <= now || request.expires_at > now.saturating_add(24 * 60 * 60) {
+        return Err(ApiError::InvalidRequest(
+            "plan expiry is outside the allowed window",
+        ));
+    }
+    if !matches!(command, MutationCommand::Plan | MutationCommand::Verify) {
+        state.check_rate_limit(&actor).await?;
+    }
+    let context = MutationContext {
+        actor: actor.clone(),
+        idempotency_key: key.to_owned(),
+        if_match: if_match.to_owned(),
+        session_version: if command == MutationCommand::Plan {
+            Some(parse_session_version(if_match)?)
+        } else {
+            None
+        },
+        request_hash: request.request_hash.clone(),
+        expires_at: request.expires_at,
+        request_id: request_id.0,
     };
-    dispatch_mutation(MutationDispatch {
-        state,
-        actor,
-        request_id,
-        resource: "change-sessions",
-        id: Some(&id),
-        command,
-        action: MutationAction::Change,
-        headers,
-        body,
+    let management = state.management;
+    Ok(match command {
+        MutationCommand::Plan => Json(
+            management
+                .plan_change(&actor, resource, &id, request, context)
+                .await?,
+        )
+        .into_response(),
+        MutationCommand::Approve => Json(
+            management
+                .approve_change(&actor, resource, &id, request, context)
+                .await?,
+        )
+        .into_response(),
+        _ => Json(
+            management
+                .mutate(resource, Some(&id), request, context)
+                .await?,
+        )
+        .into_response(),
     })
-    .await
-}
-
-fn uri_action_name(path: &str) -> &str {
-    path.rsplit('/')
-        .find(|segment| !segment.is_empty())
-        .unwrap_or("")
-}
-
-async fn plan_change(
-    State(state): State<ApiState>,
-    Extension(actor): Extension<VerifiedActor>,
-    Extension(request_id): Extension<RequestId>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Result<Json<MutationRequest>, JsonRejection>,
-) -> Result<Json<crate::dto::ChangePlanResultDto>, ApiError> {
-    validate_uuid_path(&id, "change_session_id")?;
-    let resource = "change-sessions";
-    require_json(&headers, state.security.body_limit)?;
-    let request = parse_json_body(body)?;
-    request.validate_for(resource, MutationCommand::Plan, MutationAction::Change)?;
-    validate_request_hash_header(&headers, &request.request_hash)?;
-    check_state_change(&state.security, &headers, &actor).await?;
-    state
-        .management
-        .authorize(&actor, resource, Some(&id), Permission::ChangePlan)
-        .await?;
-    let idem = required_header(&headers, "idempotency-key", 128)?;
-    let if_match = required_header(&headers, "if-match", 256)?;
-    let now = unix_now();
-    if request.expires_at <= now || request.expires_at > now.saturating_add(24 * 60 * 60) {
-        return Err(ApiError::InvalidRequest(
-            "plan expiry is outside the allowed window",
-        ));
-    }
-    state
-        .management
-        .plan_change(
-            &actor,
-            resource,
-            &id,
-            request.clone(),
-            MutationContext {
-                actor: actor.clone(),
-                idempotency_key: idem.to_owned(),
-                if_match: if_match.to_owned(),
-                session_version: Some(parse_session_version(if_match)?),
-                request_hash: request.request_hash,
-                expires_at: request.expires_at,
-                request_id: request_id.0,
-            },
-        )
-        .await
-        .map(Json)
-}
-
-async fn approve_change(
-    State(state): State<ApiState>,
-    Extension(actor): Extension<VerifiedActor>,
-    Extension(request_id): Extension<RequestId>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Result<Json<MutationRequest>, JsonRejection>,
-) -> Result<Json<ChangeApprovalDto>, ApiError> {
-    validate_uuid_path(&id, "change_session_id")?;
-    let resource = "change-sessions";
-    require_json(&headers, state.security.body_limit)?;
-    let request = parse_json_body(body)?;
-    request.validate_for(resource, MutationCommand::Approve, MutationAction::Change)?;
-    validate_request_hash_header(&headers, &request.request_hash)?;
-    check_state_change(&state.security, &headers, &actor).await?;
-    state
-        .management
-        .authorize(&actor, resource, Some(&id), Permission::ChangeApprove)
-        .await?;
-    let idem = required_header(&headers, "idempotency-key", 128)?;
-    let if_match = required_header(&headers, "if-match", 256)?;
-    let now = unix_now();
-    if request.expires_at <= now || request.expires_at > now.saturating_add(24 * 60 * 60) {
-        return Err(ApiError::InvalidRequest(
-            "plan expiry is outside the allowed window",
-        ));
-    }
-    state
-        .management
-        .approve_change(
-            &actor,
-            resource,
-            &id,
-            request.clone(),
-            MutationContext {
-                actor: actor.clone(),
-                idempotency_key: idem.to_owned(),
-                if_match: if_match.to_owned(),
-                session_version: None,
-                request_hash: request.request_hash,
-                expires_at: request.expires_at,
-                request_id: request_id.0,
-            },
-        )
-        .await
-        .map(Json)
 }
 
 /// Store bytes in the active, actor-owned change session. The response is a
@@ -623,14 +533,7 @@ async fn discover_artifacts(
         .management
         .authorize(&actor, "artifacts", None, Permission::ArtifactDiscover)
         .await?;
-    state
-        .limiter
-        .check(
-            &actor,
-            state.security.dangerous_rate_limit,
-            state.security.dangerous_rate_window,
-        )
-        .await?;
+    state.check_rate_limit(&actor).await?;
     state
         .management
         .discover_artifacts(&actor, payload)
@@ -638,72 +541,11 @@ async fn discover_artifacts(
         .map(Json)
 }
 
-async fn dispatch_mutation(dispatch: MutationDispatch<'_>) -> Result<Json<OperationDto>, ApiError> {
-    let MutationDispatch {
-        state,
-        actor,
-        request_id,
-        resource,
-        id,
-        command,
-        action,
-        headers,
-        body,
-    } = dispatch;
-    let body_limit = state.security.body_limit;
-    require_json(&headers, body_limit)?;
-    let request = parse_json_body(body)?;
-    request.validate_for(resource, command, action)?;
-    validate_request_hash_header(&headers, &request.request_hash)?;
-    check_state_change(&state.security, &headers, &actor).await?;
-    let permission = permission_for(resource, action, command);
-    state
-        .management
-        .authorize(&actor, resource, id, permission)
-        .await?;
-    if dangerous_mutation(action, command) {
-        state
-            .limiter
-            .check(
-                &actor,
-                state.security.dangerous_rate_limit,
-                state.security.dangerous_rate_window,
-            )
-            .await?;
-    }
-    let idem = required_header(&headers, "idempotency-key", 128)?;
-    let if_match = required_header(&headers, "if-match", 256)?;
-    let now = unix_now();
-    if request.expires_at <= now || request.expires_at > now.saturating_add(24 * 60 * 60) {
-        return Err(ApiError::InvalidRequest(
-            "plan expiry is outside the allowed window",
-        ));
-    }
-    let operation = state
-        .management
-        .mutate(
-            resource,
-            id,
-            request.clone(),
-            MutationContext {
-                actor,
-                idempotency_key: idem.to_owned(),
-                if_match: if_match.to_owned(),
-                session_version: None,
-                request_hash: request.request_hash,
-                expires_at: request.expires_at,
-                request_id: request_id.0,
-            },
-        )
-        .await?;
-    Ok(Json(operation))
-}
-
-fn read_permission(resource: ResourceKind) -> Permission {
+pub(crate) fn read_permission(resource: ResourceKind) -> Permission {
     match resource {
         ResourceKind::Artifacts => Permission::ArtifactDiscover,
         ResourceKind::Worlds => Permission::WorldRead,
-        ResourceKind::Endpoints => Permission::EndpointRead,
+        ResourceKind::Endpoints | ResourceKind::SftpEndpoints => Permission::EndpointRead,
         ResourceKind::AccessPolicies => Permission::AccessRead,
         ResourceKind::AuditEvents => Permission::AuditRead,
         ResourceKind::Operations => Permission::OperationRead,
@@ -711,29 +553,30 @@ fn read_permission(resource: ResourceKind) -> Permission {
     }
 }
 
-fn permission_for(resource: &str, action: MutationAction, command: MutationCommand) -> Permission {
-    match action {
-        MutationAction::Change => match resource {
-            "worlds" => Permission::WorldWrite,
-            "endpoints" => Permission::EndpointWrite,
-            "access-policies" => Permission::AccessManage,
-            _ => match command {
-                MutationCommand::Plan => Permission::ChangePlan,
-                MutationCommand::Approve => Permission::ChangeApprove,
-                MutationCommand::Apply => Permission::ChangeApply,
-                MutationCommand::Verify => Permission::ChangeVerify,
-                MutationCommand::Accept => Permission::ChangeAccept,
-                MutationCommand::Rollback => Permission::ChangeRollback,
-            },
-        },
+impl MutationCommand {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Plan,
+        Self::Approve,
+        Self::Apply,
+        Self::Verify,
+        Self::Accept,
+        Self::Rollback,
+    ];
+
+    pub(crate) fn path(self) -> String {
+        format!("{API_PREFIX}/change-sessions/{{id}}/{}", self.as_str())
     }
-}
-fn dangerous_mutation(action: MutationAction, command: MutationCommand) -> bool {
-    !matches!(
-        (action, command),
-        (MutationAction::Change, MutationCommand::Plan)
-            | (MutationAction::Change, MutationCommand::Verify)
-    )
+
+    pub(crate) fn permission(self) -> Permission {
+        match self {
+            Self::Plan => Permission::ChangePlan,
+            Self::Approve => Permission::ChangeApprove,
+            Self::Apply => Permission::ChangeApply,
+            Self::Verify => Permission::ChangeVerify,
+            Self::Accept => Permission::ChangeAccept,
+            Self::Rollback => Permission::ChangeRollback,
+        }
+    }
 }
 
 async fn operation_events(
@@ -1348,12 +1191,10 @@ async fn prepare_lifecycle(
     headers: HeaderMap,
     body: Result<Json<crate::dto::LifecycleRequest>, JsonRejection>,
 ) -> Result<Json<crate::dto::LifecyclePreview>, ApiError> {
-    require_json(&headers, state.security.body_limit)?;
-    check_state_change(&state.security, &headers, &actor).await?;
-    let key = required_header(&headers, "idempotency-key", 128)?;
+    let (request, key) = state.lifecycle_request(&actor, &headers, body).await?;
     state
         .management
-        .prepare_lifecycle(&actor, &id, parse_json_body(body)?, key)
+        .prepare_lifecycle(&actor, &id, request, key)
         .await
         .map(Json)
 }
@@ -1367,12 +1208,10 @@ async fn execute_lifecycle(
     body: Result<Json<crate::dto::LifecycleConfirmation>, JsonRejection>,
 ) -> Result<Json<OperationDto>, ApiError> {
     validate_uuid_path(&id, "change_session_id")?;
-    require_json(&headers, state.security.body_limit)?;
-    check_state_change(&state.security, &headers, &actor).await?;
-    let key = required_header(&headers, "idempotency-key", 128)?;
+    let (request, key) = state.lifecycle_request(&actor, &headers, body).await?;
     state
         .management
-        .execute_lifecycle(&actor, &id, parse_json_body(body)?, key, &request_id.0)
+        .execute_lifecycle(&actor, &id, request, key, &request_id.0)
         .await
         .map(Json)
 }

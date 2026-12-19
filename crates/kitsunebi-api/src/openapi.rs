@@ -1,6 +1,10 @@
 //! Deterministic OpenAPI 3.1 document for the HTTP surface.
 
-use crate::{API_PREFIX, dto::ResourceKind};
+use crate::{
+    API_PREFIX,
+    dto::{MutationCommand, ResourceKind},
+    routes::read_permission,
+};
 use kitsunebi_domain::Permission;
 use serde_json::{Map, Value, json};
 
@@ -13,7 +17,7 @@ pub fn openapi_document() -> Value {
         let collection = format!("{API_PREFIX}/{}", resource.as_str());
         let item = format!("{collection}/{{id}}");
         let mut collection_methods = json!({
-            "get": resource_operation("List resource", resource_read_permission(resource), "ResourceList")
+            "get": resource_operation("List resource", read_permission(resource).as_str(), "ResourceList")
         });
         collection_methods["get"]["operationId"] =
             Value::String(format!("list{}", operation_id_segment(resource.as_str())));
@@ -29,7 +33,7 @@ pub fn openapi_document() -> Value {
             "get".to_owned(),
             resource_operation(
                 "Get resource",
-                resource_read_permission(resource),
+                read_permission(resource).as_str(),
                 "Resource",
             ),
         );
@@ -38,63 +42,17 @@ pub fn openapi_document() -> Value {
         paths.insert(item, Value::Object(item_methods));
     }
 
-    for (path, action, command, permission) in [
-        (
-            "/api/v1/change-sessions/{id}/plan",
-            "change-plan",
-            "plan",
-            "change.plan",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/approve",
-            "change-approve",
-            "approve",
-            "change.approve",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/apply",
-            "change-apply",
-            "apply",
-            "change.apply",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/verify",
-            "change-verify",
-            "verify",
-            "change.verify",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/accept",
-            "change-accept",
-            "accept",
-            "change.accept",
-        ),
-        (
-            "/api/v1/change-sessions/{id}/rollback",
-            "change-rollback",
-            "rollback",
-            "change.rollback",
-        ),
-        // High-impact resource operations deliberately do not have direct
-        // action routes. They are represented by typed ChangePlan steps and
-        // can only execute through the persisted change-session lifecycle.
-    ] {
-        let mut operation = if path == "/api/v1/change-sessions/{id}/plan" {
-            plan_mutation_operation(action, command, permission)
-        } else if path == "/api/v1/change-sessions/{id}/approve" {
-            approval_mutation_operation(action, command, permission)
-        } else {
-            action_mutation_operation(action, command, permission)
+    for command in MutationCommand::ALL {
+        let path = command.path();
+        let action = format!("change-{}", command.as_str());
+        let build = match command {
+            MutationCommand::Plan => plan_mutation_operation,
+            MutationCommand::Approve => approval_mutation_operation,
+            _ => action_mutation_operation,
         };
-        if path == "/api/v1/execution-units/{id}/lifecycle" {
-            operation["x-permissions"] = json!([
-                Permission::LifecycleStart.as_str(),
-                Permission::LifecycleStop.as_str(),
-                Permission::LifecycleRestart.as_str()
-            ]);
-        }
-        operation["operationId"] = Value::String(operation_id_for_path(path));
-        paths.insert(path.to_owned(), json!({"post": operation}));
+        let mut operation = build(&action, command.as_str(), command.permission().as_str());
+        operation["operationId"] = Value::String(operation_id_for_path(&path));
+        paths.insert(path, json!({"post": operation}));
     }
     for (path, request, response) in [
         (
@@ -121,7 +79,8 @@ pub fn openapi_document() -> Value {
             "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{request}")}}}},
             "responses": {
                 "200": {"description": "Persisted result", "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{response}")}}}},
-                "403": {"description": "Permission denied"}, "409": {"description": "Stale or unverifiable operation"}, "502": {"description": "Provider unavailable"}
+                "403": {"description": "Permission denied"}, "409": {"description": "Stale or unverifiable operation"},
+                "429": {"$ref": "#/components/responses/RateLimited"}, "502": {"description": "Provider unavailable"}
             }
         }}));
     }
@@ -349,18 +308,6 @@ fn resource_operation(summary: &str, permission: &str, schema: &str) -> Value {
             "404": {"$ref": "#/components/responses/NotFound"}
         }
     })
-}
-
-fn resource_read_permission(resource: ResourceKind) -> &'static str {
-    match resource {
-        ResourceKind::Artifacts => Permission::ArtifactDiscover.as_str(),
-        ResourceKind::Worlds => Permission::WorldRead.as_str(),
-        ResourceKind::Endpoints => Permission::EndpointRead.as_str(),
-        ResourceKind::AccessPolicies => Permission::AccessRead.as_str(),
-        ResourceKind::AuditEvents => Permission::AuditRead.as_str(),
-        ResourceKind::Operations => Permission::OperationRead.as_str(),
-        _ => Permission::ServiceRead.as_str(),
-    }
 }
 
 fn public_operation(operation_id: &str, summary: &str, schema: &str) -> Value {

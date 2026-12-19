@@ -3797,6 +3797,9 @@
           "409": {
             "description": "Stale or unverifiable operation"
           },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
           "502": {
             "description": "Provider unavailable"
           }
@@ -4679,6 +4682,9 @@
           "409": {
             "description": "Stale or unverifiable operation"
           },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
           "502": {
             "description": "Provider unavailable"
           }
@@ -5218,7 +5224,7 @@
           }
         ],
         "summary": "List resource",
-        "x-permission": "service.read"
+        "x-permission": "endpoint.read"
       }
     },
     "/api/v1/sftp-endpoints/{id}": {
@@ -5251,7 +5257,7 @@
           }
         ],
         "summary": "Get resource",
-        "x-permission": "service.read"
+        "x-permission": "endpoint.read"
       }
     },
     "/api/v1/sftp-endpoints/{id}/scan": {
